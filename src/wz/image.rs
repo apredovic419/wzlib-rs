@@ -386,7 +386,7 @@ fn parse_property_value<R: Read + Seek>(
         0x09 => {
             let block_size = reader.read_u32()?;
             let end_of_block = reader.position()? + block_size as u64;
-            let result = parse_extended_property(reader, offset)?;
+            let result = parse_extended_property(reader, offset, Some(end_of_block))?;
             if reader.position()? != end_of_block {
                 reader.seek(end_of_block)?;
             }
@@ -400,6 +400,7 @@ fn parse_property_value<R: Read + Seek>(
 fn parse_extended_property<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
+    end_of_block: Option<u64>,
 ) -> WzResult<WzProperty> {
     let type_byte = reader.read_u8()?;
     let type_str = match type_byte {
@@ -445,12 +446,15 @@ fn parse_extended_property<R: Read + Seek>(
             }
             let mut points = Vec::with_capacity(count as usize);
             for i in 0..count {
-                points.push((i.to_string(), parse_extended_property(reader, offset)?));
+                points.push((
+                    i.to_string(),
+                    parse_extended_property(reader, offset, None)?,
+                ));
             }
             Ok(WzProperty::Convex { points })
         }
 
-        WZ_TYPE_SOUND => parse_sound_property(reader),
+        WZ_TYPE_SOUND => parse_sound_property(reader, end_of_block),
 
         WZ_TYPE_UOL => {
             let _skip = reader.read_u8()?;
@@ -600,7 +604,8 @@ fn parse_canvas_property<R: Read + Seek>(
     })
 }
 
-const SOUND_HEADER_LEN: usize = 51; // C#'s `soundHeader` GUIDs
+const SOUND_HEADER_LEN: usize = 51; // 1B version + 16B majortype + 16B subtype + 2B flags + 16B formattype
+const SOUND_FORMATTYPE_OFFSET: usize = 35; // 16-byte formattype GUID at the tail of the 51-byte media header
 const WAVE_FORMAT_SIZE: usize = 18; // WAVEFORMATEX base (no extra data)
 
 // Validates WAVEFORMATEX size; if invalid, tries XOR decryption with WzKey.
@@ -624,29 +629,58 @@ fn try_decrypt_wave_format(wav_header: &mut [u8], wz_key: &[u8]) -> bool {
     WAVE_FORMAT_SIZE + extra_size == wav_header.len()
 }
 
-fn parse_sound_property<R: Read + Seek>(reader: &mut WzBinaryReader<R>) -> WzResult<WzProperty> {
+fn parse_sound_property<R: Read + Seek>(
+    reader: &mut WzBinaryReader<R>,
+    end_of_block: Option<u64>,
+) -> WzResult<WzProperty> {
     let _padding = reader.read_u8()?;
     let sound_data_len = reader.read_compressed_int()?;
+    if sound_data_len < 0 {
+        return Err(WzError::Custom(format!(
+            "Invalid sound data length: {}",
+            sound_data_len
+        )));
+    }
+    let declared_len = sound_data_len as usize;
     let duration = reader.read_compressed_int()?;
 
     let header_off = reader.position()?;
-    reader.seek(header_off + SOUND_HEADER_LEN as u64)?;
-    let wav_format_len = reader.read_u8()? as usize;
-
-    reader.seek(header_off)?;
     let sound_header_bytes = reader.read_bytes(SOUND_HEADER_LEN)?;
-    let unk1 = reader.read_bytes(1)?;
-    let mut wav_format_bytes = reader.read_bytes(wav_format_len)?;
 
-    let key_slice = reader.wz_key.get_slice(0, wav_format_len.max(1));
-    try_decrypt_wave_format(&mut wav_format_bytes, key_slice);
+    // Official tracks without WAVEFORMATEX (e.g. BgmGL.img/Amorianchallenge in both
+    // v83 and modern GMS) store GUID_NULL as formattype and begin the audio stream
+    // (such as ID3/MP3) right at byte 51, so the block holds exactly 51 + declared_len.
+    let has_null_formattype = sound_header_bytes[SOUND_FORMATTYPE_OFFSET..]
+        .iter()
+        .all(|&b| b == 0);
+    let rem_from_header = end_of_block.map(|end| end.saturating_sub(header_off) as usize);
+    let header = if has_null_formattype && rem_from_header == Some(SOUND_HEADER_LEN + declared_len)
+    {
+        sound_header_bytes
+    } else {
+        let unk1 = reader.read_bytes(1)?;
+        let wav_format_len = unk1[0] as usize;
+        let mut wav_format_bytes = reader.read_bytes(wav_format_len)?;
 
-    let mut header = Vec::with_capacity(SOUND_HEADER_LEN + 1 + wav_format_len);
-    header.extend_from_slice(&sound_header_bytes);
-    header.extend_from_slice(&unk1);
-    header.extend_from_slice(&wav_format_bytes);
+        let key_slice = reader.wz_key.get_slice(0, wav_format_len.max(1));
+        try_decrypt_wave_format(&mut wav_format_bytes, key_slice);
 
-    let audio_data = reader.read_bytes(sound_data_len as usize)?;
+        let mut header = Vec::with_capacity(SOUND_HEADER_LEN + 1 + wav_format_len);
+        header.extend_from_slice(&sound_header_bytes);
+        header.extend_from_slice(&unk1);
+        header.extend_from_slice(&wav_format_bytes);
+        header
+    };
+
+    // Clamp to the enclosing 0x09 block boundary: some repacked v83 IMGs truncated
+    // each clip's payload by len(header) while leaving sound_data_len at its original
+    // value, which would otherwise overread into the next sibling or EOF on the last.
+    let audio_off = reader.position()?;
+    let audio_len = match end_of_block {
+        Some(end) => declared_len.min(end.saturating_sub(audio_off) as usize),
+        None => declared_len,
+    };
+    let audio_data = reader.read_bytes(audio_len)?;
 
     Ok(WzProperty::Sound {
         duration_ms: duration,
@@ -1295,6 +1329,143 @@ mod tests {
         } else {
             panic!("Expected Sound");
         }
+    }
+
+    #[test]
+    fn test_parse_sound_property_clamped_to_block_end() {
+        // Two consecutive truncated Sound_DX8 nodes (like repacked v83 Mob.img / Bgm*.img):
+        // declared length exceeds the actual payload in the 0x09 block by len(header).
+        // The first node must not overread into the second, and the final node must not hit EOF.
+        let build_truncated_sound = |actual_audio: &[u8], header_extra: usize| {
+            let mut sound_header = vec![0xAA; SOUND_HEADER_LEN];
+            sound_header[0] = 0x02;
+            let header_len = SOUND_HEADER_LEN + 1 + header_extra;
+            let declared_len = (actual_audio.len() + header_len) as i32;
+
+            let mut inner = Vec::new();
+            inner.push(0x00); // _padding
+            inner.push(0x80); // compressed i32
+            inner.extend_from_slice(&declared_len.to_le_bytes());
+            inner.push(0); // duration = 0
+            inner.extend_from_slice(&sound_header);
+            inner.push(header_extra as u8);
+            inner.extend(std::iter::repeat_n(0xBB, header_extra));
+            inner.extend_from_slice(actual_audio);
+            build_extended_property("Sound_DX8", &inner)
+        };
+
+        let first_audio = vec![0xFF, 0xF3, 0x30, 0xC4, 0x11, 0x22];
+        let second_audio = vec![0xFF, 0xF3, 0x30, 0xC4, 0x33, 0x44, 0x55];
+        let v1 = build_truncated_sound(&first_audio, 30);
+        let v2 = build_truncated_sound(&second_audio, 18);
+
+        let mut img = property_image_header();
+        img.push(2); // 2 root properties
+        img.push(0x00);
+        img.extend_from_slice(&encode_wz_ascii("first"));
+        img.extend_from_slice(&v1);
+        img.push(0x00);
+        img.extend_from_slice(&encode_wz_ascii("last"));
+        img.extend_from_slice(&v2);
+
+        // Full-tree parse
+        let mut reader = make_reader(img.clone());
+        let props = parse_image(&mut reader).unwrap();
+        assert_eq!(props.len(), 2);
+        match &props[0].1 {
+            WzProperty::Sound { data, header, .. } => {
+                assert_eq!(header.len(), 82);
+                assert_eq!(data, &first_audio);
+            }
+            other => panic!("Expected Sound for first, got {:?}", other),
+        }
+        match &props[1].1 {
+            WzProperty::Sound { data, header, .. } => {
+                assert_eq!(header.len(), 70);
+                assert_eq!(data, &second_audio);
+            }
+            other => panic!("Expected Sound for last, got {:?}", other),
+        }
+
+        // Targeted path parse (both eager and lazy) on both first and EOF-adjacent last node
+        let mut reader = make_reader(img.clone());
+        let found_first = parse_image_path(&mut reader, &["first"]).unwrap().unwrap();
+        assert!(matches!(found_first, WzProperty::Sound { data, .. } if data == first_audio));
+
+        let src: std::sync::Arc<[u8]> = std::sync::Arc::from(img.into_boxed_slice());
+        let mut reader = make_reader(src.to_vec());
+        let found_last = parse_image_path_lazy(&mut reader, src, &["last"])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(found_last, WzProperty::Sound { data, .. } if data == second_audio));
+    }
+
+    #[test]
+    fn test_parse_sound_property_without_wave_format() {
+        // BgmGL.img/Amorianchallenge layout: 51-byte header with GUID_NULL formattype
+        // followed directly by an ID3-tagged MP3 (byte 51 is 'I' = 0x49 = 73, NOT wav_format_len).
+        let mut sound_header = vec![0x00; SOUND_HEADER_LEN];
+        sound_header[0] = 0x01;
+        sound_header[1] = 0x83; // MEDIATYPE_Stream prefix
+        sound_header[33] = 0x01;
+        sound_header[34] = 0x01;
+        // bytes [35..51] remain zero (GUID_NULL)
+
+        let audio_data = b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\xd2\x00".to_vec();
+        let mut inner = Vec::new();
+        inner.push(0x00); // _padding
+        inner.push(audio_data.len() as u8);
+        inner.push(0x80); // compressed i32 duration
+        inner.extend_from_slice(&168_081i32.to_le_bytes());
+        inner.extend_from_slice(&sound_header);
+        inner.extend_from_slice(&audio_data);
+
+        let snd_val = build_extended_property("Sound_DX8", &inner);
+
+        let mut img = property_image_header();
+        img.push(2);
+        img.push(0x00);
+        img.extend_from_slice(&encode_wz_ascii("Amorianchallenge"));
+        img.extend_from_slice(&snd_val);
+        // Trailing sibling to ensure no overread past block_end
+        img.push(0x00);
+        img.extend_from_slice(&encode_wz_ascii("next"));
+        img.push(0x03);
+        img.push(42);
+
+        let mut reader = make_reader(img);
+        let props = parse_image(&mut reader).unwrap();
+        assert_eq!(props.len(), 2);
+        match &props[0].1 {
+            WzProperty::Sound {
+                duration_ms,
+                data,
+                header,
+            } => {
+                assert_eq!(*duration_ms, 168_081);
+                assert_eq!(header.len(), SOUND_HEADER_LEN);
+                assert_eq!(header, &sound_header);
+                assert_eq!(data, &audio_data);
+            }
+            other => panic!("Expected Sound, got {:?}", other),
+        }
+        assert_eq!(props[1].0, "next");
+        assert_eq!(props[1].1.as_int(), Some(42));
+    }
+
+    #[test]
+    fn test_parse_sound_property_negative_length_errors() {
+        let mut inner = Vec::new();
+        inner.push(0x00); // _padding
+        inner.push((-1i8) as u8); // sound_data_len = -1
+        inner.push(0); // duration
+        inner.extend_from_slice(&[0u8; SOUND_HEADER_LEN]);
+
+        let value = build_extended_property("Sound_DX8", &inner);
+        let data = build_image_with_property("bad", &value);
+        let mut reader = make_reader(data);
+        let err = parse_image(&mut reader).unwrap_err();
+        assert!(matches!(err, WzError::Custom(_)));
     }
 
     // ── UOL property ──────────────────────────────────────────────

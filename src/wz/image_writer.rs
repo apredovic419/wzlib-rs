@@ -488,6 +488,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_roundtrip_sound_without_wave_format() {
+        // 51-byte header with GUID_NULL formattype and no WAVEFORMATEX tail (BgmGL/Amorianchallenge).
+        let mut header = vec![0u8; 51];
+        header[0] = 0x01;
+        header[1] = 0x83;
+        header[33] = 0x01;
+        header[34] = 0x01;
+        let payload = b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\xd2\x00".to_vec();
+
+        let sound = WzProperty::Sound {
+            duration_ms: 168_081,
+            data: payload.clone(),
+            header: header.clone(),
+        };
+        let props = write_then_read(vec![("Amorianchallenge".into(), sound)]);
+        match &props[0].1 {
+            WzProperty::Sound {
+                duration_ms,
+                data,
+                header: got_header,
+            } => {
+                assert_eq!(*duration_ms, 168_081);
+                assert_eq!(got_header, &header);
+                assert_eq!(data, &payload);
+            }
+            other => panic!("Expected Sound, got {:?}", other),
+        }
+    }
+
     // ── UOL ──────────────────────────────────────────────────────────
 
     #[test]
