@@ -7,16 +7,16 @@ use serde::{Deserialize, Serialize};
 use crate::wz::mcv::McvHeader;
 use crate::wz::types::WzPngFormat;
 
-/// Compressed Canvas pixel bytes, either owned or referencing a shared source buffer.
+/// Binary payload for WZ properties (Canvas, Sound, RawData, Video, Lua),
+/// either owned or referencing a shared source buffer.
 ///
-/// `Loaded` is the eager form produced by [`parse_wz_image`](crate::wz::image::parse_wz_image)
-/// and all build/edit/xml paths. `Ref` is produced by
-/// [`parse_wz_image_lazy`](crate::wz::image::parse_wz_image_lazy): it records an
-/// `offset`/`len` into a shared `Arc<[u8]>` (the original image bytes) instead of
-/// copying, so parsing a large IMG does not duplicate every frame's pixel data.
+/// `Loaded` is the eager form produced by [`parse_wz_image`](crate::parse_wz_image)
+/// and build/edit/xml paths. `Ref` is produced by
+/// [`parse_wz_image_lazy`](crate::parse_wz_image_lazy): it records an
+/// `offset`/`len` into a shared `Arc<[u8]>` instead of copying.
 /// Both forms deref to `&[u8]`, so consumers read them identically.
 #[derive(Debug, Clone)]
-pub enum CanvasData {
+pub enum BlobData {
     Loaded(Vec<u8>),
     Ref {
         src: Arc<[u8]>,
@@ -25,20 +25,22 @@ pub enum CanvasData {
     },
 }
 
-impl CanvasData {
+pub type CanvasData = BlobData;
+
+impl BlobData {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
-            CanvasData::Loaded(v) => v,
+            BlobData::Loaded(v) => v,
             // offset/len are recorded from real read positions, so the range is valid
             // by construction; fall back to empty if a corrupt Ref ever escapes.
-            CanvasData::Ref { src, offset, len } => src.get(*offset..*offset + *len).unwrap_or(&[]),
+            BlobData::Ref { src, offset, len } => src.get(*offset..*offset + *len).unwrap_or(&[]),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
-            CanvasData::Loaded(v) => v.len(),
-            CanvasData::Ref { len, .. } => *len,
+            BlobData::Loaded(v) => v.len(),
+            BlobData::Ref { len, .. } => *len,
         }
     }
 
@@ -46,44 +48,142 @@ impl CanvasData {
         self.len() == 0
     }
 
+    pub fn is_lazy(&self) -> bool {
+        matches!(self, BlobData::Ref { .. })
+    }
+
     pub fn to_vec(&self) -> Vec<u8> {
         self.as_bytes().to_vec()
     }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            BlobData::Loaded(v) => v,
+            BlobData::Ref { .. } => self.as_bytes().to_vec(),
+        }
+    }
 }
 
-impl std::ops::Deref for CanvasData {
+impl std::ops::Deref for BlobData {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         self.as_bytes()
     }
 }
 
-impl AsRef<[u8]> for CanvasData {
+impl AsRef<[u8]> for BlobData {
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
     }
 }
 
-impl Default for CanvasData {
+impl Default for BlobData {
     fn default() -> Self {
-        CanvasData::Loaded(Vec::new())
+        BlobData::Loaded(Vec::new())
+    }
+}
+
+impl From<Vec<u8>> for BlobData {
+    fn from(v: Vec<u8>) -> Self {
+        BlobData::Loaded(v)
+    }
+}
+
+impl PartialEq for BlobData {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for BlobData {}
+
+impl PartialEq<[u8]> for BlobData {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_bytes() == other
+    }
+}
+
+impl PartialEq<&[u8]> for BlobData {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_bytes() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for BlobData {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_bytes() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[u8; N]> for BlobData {
+    fn eq(&self, other: &[u8; N]) -> bool {
+        self.as_bytes() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for BlobData {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_bytes() == other.as_slice()
     }
 }
 
 // Serializes identically to the old `Vec<u8>` field (a byte sequence); always
 // deserializes back into the owned `Loaded` form.
-impl Serialize for CanvasData {
+impl Serialize for BlobData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.as_bytes().serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for CanvasData {
+impl<'de> Deserialize<'de> for BlobData {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(CanvasData::Loaded(Vec::<u8>::deserialize(deserializer)?))
+        Ok(BlobData::Loaded(Vec::<u8>::deserialize(deserializer)?))
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasProperty {
+    pub width: i32,
+    pub height: i32,
+    pub format: WzPngFormat,
+    /// WZ scale exponent (`format2`). The pixel data is stored at
+    /// `(width >> scale) × (height >> scale)` and must be nearest-neighbor
+    /// upscaled to `(width, height)`. Almost always 0. See
+    /// [`crate::image::decode_canvas_pixels`].
+    #[serde(default)]
+    pub scale: u8,
+    pub properties: Vec<(String, WzProperty)>,
+    pub png_data: BlobData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SoundProperty {
+    pub duration_ms: i32,
+    pub data: BlobData,
+    pub header: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawDataProperty {
+    pub raw_type: u8,
+    pub properties: Vec<(String, WzProperty)>,
+    pub data: BlobData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoProperty {
+    pub video_type: u8,
+    pub properties: Vec<(String, WzProperty)>,
+    #[serde(default)]
+    pub data_offset: u64,
+    #[serde(default)]
+    pub data_length: u32,
+    pub mcv_header: Option<McvHeader>,
+    pub video_data: Option<BlobData>,
+}
+
+// Heavy payload variants are boxed so `size_of::<WzProperty>() <= 32` bytes
+// and scalar/string/subproperty trees do not pay for Canvas/Video fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WzProperty {
     Null,           // 0x00
@@ -98,19 +198,7 @@ pub enum WzProperty {
         properties: Vec<(String, WzProperty)>,
     },
 
-    Canvas {
-        width: i32,
-        height: i32,
-        format: WzPngFormat,
-        /// WZ scale exponent (`format2`). The pixel data is stored at
-        /// `(width >> scale) × (height >> scale)` and must be nearest-neighbor
-        /// upscaled to `(width, height)`. Almost always 0. See
-        /// [`crate::image::decode_canvas_pixels`].
-        #[serde(default)]
-        scale: u8,
-        properties: Vec<(String, WzProperty)>,
-        png_data: CanvasData, // compressed pixel bytes (owned or shared-ref), not yet decoded
-    },
+    Canvas(Box<CanvasProperty>),
 
     Vector {
         x: i32,
@@ -121,32 +209,15 @@ pub enum WzProperty {
         points: Vec<(String, WzProperty)>,
     },
 
-    Sound {
-        duration_ms: i32,
-        data: Vec<u8>,
-        header: Vec<u8>,
-    },
+    Sound(Box<SoundProperty>),
 
     Uol(String),
 
-    Lua(Vec<u8>),
+    Lua(Box<BlobData>),
 
-    RawData {
-        raw_type: u8,
-        properties: Vec<(String, WzProperty)>,
-        data: Vec<u8>,
-    },
+    RawData(Box<RawDataProperty>),
 
-    Video {
-        video_type: u8,
-        properties: Vec<(String, WzProperty)>,
-        #[serde(default)]
-        data_offset: u64,
-        #[serde(default)]
-        data_length: u32,
-        mcv_header: Option<McvHeader>,
-        video_data: Option<Vec<u8>>,
-    },
+    Video(Box<VideoProperty>),
 }
 
 impl WzProperty {
@@ -177,11 +248,11 @@ impl WzProperty {
 
     pub fn children(&self) -> Option<&[(String, WzProperty)]> {
         match self {
-            WzProperty::SubProperty { properties, .. } => Some(properties),
-            WzProperty::Canvas { properties, .. } => Some(properties),
+            WzProperty::SubProperty { properties } => Some(properties),
+            WzProperty::Canvas(c) => Some(&c.properties),
             WzProperty::Convex { points } => Some(points),
-            WzProperty::Video { properties, .. } => Some(properties),
-            WzProperty::RawData { properties, .. } if !properties.is_empty() => Some(properties),
+            WzProperty::Video(v) => Some(&v.properties),
+            WzProperty::RawData(r) if !r.properties.is_empty() => Some(&r.properties),
             _ => None,
         }
     }
@@ -276,28 +347,65 @@ mod tests {
 
     #[test]
     fn test_children_canvas() {
-        let prop = WzProperty::Canvas {
+        let prop = WzProperty::Canvas(Box::new(CanvasProperty {
             width: 1,
             height: 1,
             format: WzPngFormat::Bgra8888,
             scale: 0,
             properties: vec![("origin".into(), WzProperty::Vector { x: 0, y: 0 })],
-            png_data: CanvasData::Loaded(vec![]),
-        };
+            png_data: BlobData::Loaded(vec![]),
+        }));
         assert_eq!(prop.children().unwrap().len(), 1);
     }
 
     #[test]
     fn test_children_video() {
-        let prop = WzProperty::Video {
+        let prop = WzProperty::Video(Box::new(VideoProperty {
             video_type: 0,
             properties: vec![("fps".into(), WzProperty::Int(30))],
             data_offset: 0,
             data_length: 0,
             mcv_header: None,
             video_data: None,
-        };
+        }));
         assert_eq!(prop.children().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_wz_property_compact_size() {
+        assert!(
+            std::mem::size_of::<WzProperty>() <= 32,
+            "WzProperty grew to {} bytes",
+            std::mem::size_of::<WzProperty>()
+        );
+        assert!(
+            std::mem::size_of::<(String, WzProperty)>() <= 56,
+            "(String, WzProperty) grew to {} bytes",
+            std::mem::size_of::<(String, WzProperty)>()
+        );
+    }
+
+    #[test]
+    fn test_boxed_variants_serde_wire_compat() {
+        let canvas = WzProperty::Canvas(Box::new(CanvasProperty {
+            width: 2,
+            height: 3,
+            format: WzPngFormat::Bgra8888,
+            scale: 0,
+            properties: vec![],
+            png_data: BlobData::Loaded(vec![1, 2]),
+        }));
+        let json = serde_json::to_value(&canvas).unwrap();
+        assert_eq!(json["Canvas"]["width"], 2);
+        assert_eq!(json["Canvas"]["png_data"], serde_json::json!([1, 2]));
+        let roundtrip: WzProperty = serde_json::from_value(json).unwrap();
+        assert!(matches!(roundtrip, WzProperty::Canvas(c) if c.width == 2 && c.png_data == [1, 2]));
+
+        let lua = WzProperty::Lua(Box::new(BlobData::Loaded(vec![0x1B, 0x4C])));
+        let json = serde_json::to_value(&lua).unwrap();
+        assert_eq!(json["Lua"], serde_json::json!([0x1B, 0x4C]));
+        let roundtrip: WzProperty = serde_json::from_value(json).unwrap();
+        assert!(matches!(roundtrip, WzProperty::Lua(b) if *b == [0x1B, 0x4C]));
     }
 
     #[test]

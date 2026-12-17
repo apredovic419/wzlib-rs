@@ -78,29 +78,22 @@ fn prop_to_json(
             let children = children_to_json_inner(properties, blobs);
             json!({ "name": name, "type": "SubProperty", "children": children })
         }
-        WzProperty::Canvas {
-            width,
-            height,
-            format,
-            scale,
-            properties,
-            png_data,
-        } => {
-            let children = children_to_json_inner(properties, blobs.as_deref_mut());
+        WzProperty::Canvas(c) => {
+            let children = children_to_json_inner(&c.properties, blobs.as_deref_mut());
             let mut obj = json!({
                 "name": name,
                 "type": "Canvas",
-                "width": width,
-                "height": height,
-                "format": format.format_id(),
-                "scale": scale,
+                "width": c.width,
+                "height": c.height,
+                "format": c.format.format_id(),
+                "scale": c.scale,
                 "children": children,
             });
             if let Some(blobs) = blobs {
                 obj["blobIndex"] = json!(blobs.len());
-                blobs.push(png_data.to_vec());
+                blobs.push(c.png_data.to_vec());
             } else {
-                obj["dataLength"] = json!(png_data.len());
+                obj["dataLength"] = json!(c.png_data.len());
             }
             obj
         }
@@ -111,17 +104,13 @@ fn prop_to_json(
                 .collect();
             json!({ "name": name, "type": "Convex", "children": pts })
         }
-        WzProperty::Sound {
-            duration_ms,
-            data,
-            header,
-        } => {
-            let mut obj = json!({ "name": name, "type": "Sound", "duration_ms": duration_ms });
+        WzProperty::Sound(s) => {
+            let mut obj = json!({ "name": name, "type": "Sound", "duration_ms": s.duration_ms });
             if let Some(blobs) = blobs {
                 obj["blobIndex"] = json!(blobs.len());
-                blobs.push(pack_sound_blob(header, data));
+                blobs.push(pack_sound_blob(&s.header, &s.data));
             } else {
-                obj["dataLength"] = json!(data.len());
+                obj["dataLength"] = json!(s.data.len());
             }
             obj
         }
@@ -129,53 +118,42 @@ fn prop_to_json(
             let mut obj = json!({ "name": name, "type": "Lua" });
             if let Some(blobs) = blobs {
                 obj["blobIndex"] = json!(blobs.len());
-                blobs.push(data.clone());
+                blobs.push(data.to_vec());
             } else {
                 obj["dataLength"] = json!(data.len());
             }
             obj
         }
-        WzProperty::RawData {
-            raw_type,
-            properties,
-            data,
-        } => {
-            let children = children_to_json_inner(properties, blobs.as_deref_mut());
-            let mut obj = json!({ "name": name, "type": "RawData", "rawDataType": raw_type });
+        WzProperty::RawData(r) => {
+            let children = children_to_json_inner(&r.properties, blobs.as_deref_mut());
+            let mut obj = json!({ "name": name, "type": "RawData", "rawDataType": r.raw_type });
             if !children.is_empty() {
                 obj["children"] = json!(children);
             }
             if let Some(blobs) = blobs {
                 obj["blobIndex"] = json!(blobs.len());
-                blobs.push(data.clone());
+                blobs.push(r.data.to_vec());
             } else {
-                obj["dataLength"] = json!(data.len());
+                obj["dataLength"] = json!(r.data.len());
             }
             obj
         }
-        WzProperty::Video {
-            video_type,
-            properties,
-            data_length,
-            mcv_header,
-            video_data,
-            ..
-        } => {
-            let children = children_to_json_inner(properties, blobs.as_deref_mut());
+        WzProperty::Video(v) => {
+            let children = children_to_json_inner(&v.properties, blobs.as_deref_mut());
             let mut obj = json!({
                 "name": name,
                 "type": "Video",
-                "videoType": video_type,
-                "dataLength": data_length,
+                "videoType": v.video_type,
+                "dataLength": v.data_length,
                 "children": children,
             });
             if let Some(blobs) = blobs {
-                if let Some(vdata) = video_data {
+                if let Some(vdata) = &v.video_data {
                     obj["blobIndex"] = json!(blobs.len());
-                    blobs.push(vdata.clone());
+                    blobs.push(vdata.to_vec());
                 }
             }
-            if let Some(header) = mcv_header {
+            if let Some(header) = &v.mcv_header {
                 obj["mcv"] = json!({
                     "fourcc": header.fourcc,
                     "width": header.width,
@@ -224,83 +202,64 @@ fn prop_to_json_b64(name: &str, prop: &WzProperty) -> serde_json::Value {
                 .collect();
             json!({ "name": name, "type": "SubProperty", "children": children })
         }
-        WzProperty::Canvas {
-            width,
-            height,
-            format,
-            scale,
-            properties,
-            png_data,
-        } => {
-            let children: Vec<_> = properties
+        WzProperty::Canvas(c) => {
+            let children: Vec<_> = c
+                .properties
                 .iter()
                 .map(|(n, p)| prop_to_json_b64(n, p))
                 .collect();
             json!({
                 "name": name, "type": "Canvas",
-                "width": width, "height": height, "format": format.format_id(),
-                "scale": scale,
+                "width": c.width, "height": c.height, "format": c.format.format_id(),
+                "scale": c.scale,
                 "children": children,
-                "base64Data": base64::engine::general_purpose::STANDARD.encode(png_data),
+                "base64Data": base64::engine::general_purpose::STANDARD.encode(&c.png_data),
             })
         }
         WzProperty::Convex { points } => {
             let pts: Vec<_> = points.iter().map(|(n, p)| prop_to_json_b64(n, p)).collect();
             json!({ "name": name, "type": "Convex", "children": pts })
         }
-        WzProperty::Sound {
-            duration_ms,
-            data,
-            header,
-        } => {
-            let blob = pack_sound_blob(header, data);
+        WzProperty::Sound(s) => {
+            let blob = pack_sound_blob(&s.header, &s.data);
             json!({
-                "name": name, "type": "Sound", "duration_ms": duration_ms,
+                "name": name, "type": "Sound", "duration_ms": s.duration_ms,
                 "base64Data": base64::engine::general_purpose::STANDARD.encode(&blob),
             })
         }
         WzProperty::Lua(data) => {
             json!({
                 "name": name, "type": "Lua",
-                "base64Data": base64::engine::general_purpose::STANDARD.encode(data),
+                "base64Data": base64::engine::general_purpose::STANDARD.encode(data.as_bytes()),
             })
         }
-        WzProperty::RawData {
-            raw_type,
-            properties,
-            data,
-        } => {
-            let children: Vec<_> = properties
+        WzProperty::RawData(r) => {
+            let children: Vec<_> = r
+                .properties
                 .iter()
                 .map(|(n, p)| prop_to_json_b64(n, p))
                 .collect();
-            let mut obj = json!({ "name": name, "type": "RawData", "rawDataType": raw_type });
+            let mut obj = json!({ "name": name, "type": "RawData", "rawDataType": r.raw_type });
             if !children.is_empty() {
                 obj["children"] = json!(children);
             }
-            obj["base64Data"] = json!(base64::engine::general_purpose::STANDARD.encode(data));
+            obj["base64Data"] = json!(base64::engine::general_purpose::STANDARD.encode(&r.data));
             obj
         }
-        WzProperty::Video {
-            video_type,
-            properties,
-            data_length,
-            mcv_header,
-            video_data,
-            ..
-        } => {
-            let children: Vec<_> = properties
+        WzProperty::Video(v) => {
+            let children: Vec<_> = v
+                .properties
                 .iter()
                 .map(|(n, p)| prop_to_json_b64(n, p))
                 .collect();
             let mut obj = json!({
                 "name": name, "type": "Video",
-                "videoType": video_type, "dataLength": data_length, "children": children,
+                "videoType": v.video_type, "dataLength": v.data_length, "children": children,
             });
-            if let Some(vdata) = video_data {
+            if let Some(vdata) = &v.video_data {
                 obj["base64Data"] = json!(base64::engine::general_purpose::STANDARD.encode(vdata));
             }
-            if let Some(h) = mcv_header {
+            if let Some(h) = &v.mcv_header {
                 obj["mcv"] = json!({
                     "fourcc": h.fourcc, "width": h.width, "height": h.height,
                     "frameCount": h.frame_count, "dataFlags": h.data_flags,
@@ -363,23 +322,21 @@ fn find_property<'a>(
 
 fn decode_canvas(prop: &WzProperty, iv: &[u8; 4]) -> Result<Vec<u8>, JsError> {
     match prop {
-        WzProperty::Canvas {
-            width,
-            height,
-            format,
-            scale,
-            png_data,
-            ..
-        } => {
+        WzProperty::Canvas(c) => {
             let wz_key = crypto::aes_encryption::generate_wz_key(iv, 0x10000, None);
-            let raw = image::decompress_png_data(png_data, Some(&wz_key))
+            let raw = image::decompress_png_data(&c.png_data, Some(&wz_key))
                 .map_err(|e| JsError::new(&format!("Decompress failed: {}", e)))?;
-            let rgba =
-                image::decode_canvas_pixels(&raw, *width as u32, *height as u32, *scale, *format)
-                    .map_err(|e| JsError::new(&format!("Pixel decode failed: {}", e)))?;
+            let rgba = image::decode_canvas_pixels(
+                &raw,
+                c.width as u32,
+                c.height as u32,
+                c.scale,
+                c.format,
+            )
+            .map_err(|e| JsError::new(&format!("Pixel decode failed: {}", e)))?;
             let mut result = Vec::with_capacity(8 + rgba.len());
-            result.extend_from_slice(&(*width as u32).to_le_bytes());
-            result.extend_from_slice(&(*height as u32).to_le_bytes());
+            result.extend_from_slice(&(c.width as u32).to_le_bytes());
+            result.extend_from_slice(&(c.height as u32).to_le_bytes());
             result.extend_from_slice(&rgba);
             Ok(result)
         }
@@ -389,20 +346,17 @@ fn decode_canvas(prop: &WzProperty, iv: &[u8; 4]) -> Result<Vec<u8>, JsError> {
 
 fn extract_sound(prop: &WzProperty, _iv: &[u8; 4]) -> Result<Vec<u8>, JsError> {
     match prop {
-        WzProperty::Sound { data, .. } => Ok(data.clone()),
+        WzProperty::Sound(s) => Ok(s.data.to_vec()),
         _ => Err(JsError::new("Property at path is not a Sound")),
     }
 }
 
 fn extract_video(prop: &WzProperty, _iv: &[u8; 4]) -> Result<Vec<u8>, JsError> {
     match prop {
-        WzProperty::Video {
-            video_data: Some(data),
-            ..
-        } => Ok(data.clone()),
-        WzProperty::Video {
-            video_data: None, ..
-        } => Err(JsError::new("Video property has no video_data loaded")),
+        WzProperty::Video(v) => match &v.video_data {
+            Some(data) => Ok(data.to_vec()),
+            None => Err(JsError::new("Video property has no video_data loaded")),
+        },
         _ => Err(JsError::new("Property at path is not a Video")),
     }
 }
@@ -710,7 +664,7 @@ pub fn decode_wz_canvas(
         prop_path,
         custom_iv,
         "Canvas",
-        &|p| matches!(p, WzProperty::Canvas { .. }),
+        &|p| matches!(p, WzProperty::Canvas(_)),
         &decode_canvas,
     )
 }
@@ -732,7 +686,7 @@ pub fn extract_wz_sound(
         prop_path,
         custom_iv,
         "Sound",
-        &|p| matches!(p, WzProperty::Sound { .. }),
+        &|p| matches!(p, WzProperty::Sound(_)),
         &extract_sound,
     )
 }
@@ -754,7 +708,7 @@ pub fn extract_wz_video(
         prop_path,
         custom_iv,
         "Video",
-        &|p| matches!(p, WzProperty::Video { .. }),
+        &|p| matches!(p, WzProperty::Video(_)),
         &extract_video,
     )
 }
@@ -833,7 +787,7 @@ pub fn decode_ms_canvas(
         entry_index,
         prop_path,
         "Canvas",
-        &|p| matches!(p, WzProperty::Canvas { .. }),
+        &|p| matches!(p, WzProperty::Canvas(_)),
         &decode_canvas,
     )
 }
@@ -851,7 +805,7 @@ pub fn extract_ms_sound(
         entry_index,
         prop_path,
         "Sound",
-        &|p| matches!(p, WzProperty::Sound { .. }),
+        &|p| matches!(p, WzProperty::Sound(_)),
         &extract_sound,
     )
 }
@@ -869,7 +823,7 @@ pub fn extract_ms_video(
         entry_index,
         prop_path,
         "Video",
-        &|p| matches!(p, WzProperty::Video { .. }),
+        &|p| matches!(p, WzProperty::Video(_)),
         &extract_video,
     )
 }
@@ -1211,16 +1165,16 @@ fn json_node_to_property(
         "SubProperty" => WzProperty::SubProperty {
             properties: parse_children(node, blobs)?,
         },
-        "Canvas" => WzProperty::Canvas {
+        "Canvas" => WzProperty::Canvas(Box::new(crate::wz::properties::CanvasProperty {
             width: node["width"].as_i64().unwrap_or(0) as i32,
             height: node["height"].as_i64().unwrap_or(0) as i32,
             format: WzPngFormat::from_combined(node["format"].as_u64().unwrap_or(2) as u32),
             scale: node["scale"].as_u64().unwrap_or(0) as u8,
             properties: parse_children(node, blobs)?,
-            png_data: crate::wz::properties::CanvasData::Loaded(
+            png_data: crate::wz::properties::BlobData::Loaded(
                 get_blob(node, blobs, "Canvas")?.to_vec(),
             ),
-        },
+        })),
         "Convex" => {
             let points = node["children"]
                 .as_array()
@@ -1238,35 +1192,42 @@ fn json_node_to_property(
         }
         "Sound" => {
             let (header, audio_data) = unpack_sound_blob(get_blob(node, blobs, "Sound")?)?;
-            WzProperty::Sound {
+            WzProperty::Sound(Box::new(crate::wz::properties::SoundProperty {
                 duration_ms: node["duration_ms"].as_i64().unwrap_or(0) as i32,
                 header: header.to_vec(),
-                data: audio_data.to_vec(),
-            }
+                data: crate::wz::properties::BlobData::Loaded(audio_data.to_vec()),
+            }))
         }
-        "Lua" => WzProperty::Lua(get_blob(node, blobs, "Lua")?.to_vec()),
-        "RawData" => WzProperty::RawData {
+        "Lua" => WzProperty::Lua(Box::new(crate::wz::properties::BlobData::Loaded(
+            get_blob(node, blobs, "Lua")?.to_vec(),
+        ))),
+        "RawData" => WzProperty::RawData(Box::new(crate::wz::properties::RawDataProperty {
             raw_type: node["rawDataType"].as_u64().unwrap_or(0) as u8,
             properties: parse_children(node, blobs)?,
-            data: get_blob(node, blobs, "RawData")?.to_vec(),
-        },
+            data: crate::wz::properties::BlobData::Loaded(
+                get_blob(node, blobs, "RawData")?.to_vec(),
+            ),
+        })),
         "Video" => {
             let video_data = node["blobIndex"]
                 .as_u64()
-                .map(|_| get_blob(node, blobs, "Video").map(|b| b.to_vec()))
+                .map(|_| {
+                    get_blob(node, blobs, "Video")
+                        .map(|b| crate::wz::properties::BlobData::Loaded(b.to_vec()))
+                })
                 .transpose()?;
             let data_length = video_data
                 .as_ref()
                 .map(|d| d.len() as u32)
                 .unwrap_or(node["dataLength"].as_u64().unwrap_or(0) as u32);
-            WzProperty::Video {
+            WzProperty::Video(Box::new(crate::wz::properties::VideoProperty {
                 video_type: node["videoType"].as_u64().unwrap_or(0) as u8,
                 properties: parse_children(node, blobs)?,
                 data_offset: 0,
                 data_length,
                 mcv_header: None,
                 video_data,
-            }
+            }))
         }
         other => return Err(JsError::new(&format!("Unknown property type: {other}"))),
     };

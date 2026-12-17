@@ -53,13 +53,13 @@ fn is_extended(prop: &WzProperty) -> bool {
     matches!(
         prop,
         WzProperty::SubProperty { .. }
-            | WzProperty::Canvas { .. }
+            | WzProperty::Canvas(_)
             | WzProperty::Vector { .. }
             | WzProperty::Convex { .. }
-            | WzProperty::Sound { .. }
+            | WzProperty::Sound(_)
             | WzProperty::Uol(_)
-            | WzProperty::RawData { .. }
-            | WzProperty::Video { .. }
+            | WzProperty::RawData(_)
+            | WzProperty::Video(_)
     )
 }
 
@@ -151,35 +151,28 @@ fn write_extended_content<W: Write + Seek>(
             write_property_list(writer, properties)
         }
 
-        WzProperty::Canvas {
-            width,
-            height,
-            format,
-            scale,
-            properties,
-            png_data,
-        } => {
+        WzProperty::Canvas(c) => {
             writer.write_string_value(WZ_TYPE_CANVAS, 0x73, 0x1B)?;
             writer.write_u8(0)?; // separator
 
-            if properties.is_empty() {
+            if c.properties.is_empty() {
                 writer.write_u8(0)?;
             } else {
                 writer.write_u8(1)?;
-                write_property_list(writer, properties)?;
+                write_property_list(writer, &c.properties)?;
             }
 
-            writer.write_compressed_int(*width)?;
-            writer.write_compressed_int(*height)?;
+            writer.write_compressed_int(c.width)?;
+            writer.write_compressed_int(c.height)?;
             // First compressed int = full codec id; second = scale exponent
             // (`format2`). This mirrors the real WZ layout — never split the
             // codec id across the two fields (see `WzPngFormat::from_combined`).
-            writer.write_compressed_int(format.format_id() as i32)?;
-            writer.write_compressed_int(*scale as i32)?;
+            writer.write_compressed_int(c.format.format_id() as i32)?;
+            writer.write_compressed_int(c.scale as i32)?;
             writer.write_i32(0)?; // padding
-            writer.write_i32(png_data.len() as i32 + 1)?;
+            writer.write_i32(c.png_data.len() as i32 + 1)?;
             writer.write_u8(0)?; // header byte
-            writer.write_bytes(png_data)
+            writer.write_bytes(&c.png_data)
         }
 
         WzProperty::Vector { x, y } => {
@@ -197,17 +190,13 @@ fn write_extended_content<W: Write + Seek>(
             Ok(())
         }
 
-        WzProperty::Sound {
-            duration_ms,
-            data,
-            header,
-        } => {
+        WzProperty::Sound(s) => {
             writer.write_string_value(WZ_TYPE_SOUND, 0x73, 0x1B)?;
             writer.write_u8(0)?; // padding
-            writer.write_compressed_int(data.len() as i32)?;
-            writer.write_compressed_int(*duration_ms)?;
-            writer.write_bytes(header)?;
-            writer.write_bytes(data)
+            writer.write_compressed_int(s.data.len() as i32)?;
+            writer.write_compressed_int(s.duration_ms)?;
+            writer.write_bytes(&s.header)?;
+            writer.write_bytes(&s.data)
         }
 
         WzProperty::Uol(path) => {
@@ -216,45 +205,36 @@ fn write_extended_content<W: Write + Seek>(
             writer.write_string_value(path, 0x00, 0x01)
         }
 
-        WzProperty::RawData {
-            raw_type,
-            properties,
-            data,
-        } => {
+        WzProperty::RawData(r) => {
             writer.write_string_value(WZ_TYPE_RAW_DATA, 0x73, 0x1B)?;
-            writer.write_u8(*raw_type)?;
-            if *raw_type == 1 {
-                if properties.is_empty() {
+            writer.write_u8(r.raw_type)?;
+            if r.raw_type == 1 {
+                if r.properties.is_empty() {
                     writer.write_u8(0)?;
                 } else {
                     writer.write_u8(1)?;
-                    write_property_list(writer, properties)?;
+                    write_property_list(writer, &r.properties)?;
                 }
             }
-            writer.write_compressed_int(data.len() as i32)?;
-            writer.write_bytes(data)
+            writer.write_compressed_int(r.data.len() as i32)?;
+            writer.write_bytes(&r.data)
         }
 
-        WzProperty::Video {
-            video_type,
-            properties,
-            video_data,
-            ..
-        } => {
-            let data = video_data.as_ref().ok_or_else(|| {
+        WzProperty::Video(v) => {
+            let data = v.video_data.as_ref().ok_or_else(|| {
                 WzError::Custom("Video property requires video_data for writing".into())
             })?;
             writer.write_string_value(WZ_TYPE_VIDEO, 0x73, 0x1B)?;
             writer.write_u8(0)?; // separator
 
-            if properties.is_empty() {
+            if v.properties.is_empty() {
                 writer.write_u8(0)?;
             } else {
                 writer.write_u8(1)?;
-                write_property_list(writer, properties)?;
+                write_property_list(writer, &v.properties)?;
             }
 
-            writer.write_u8(*video_type)?;
+            writer.write_u8(v.video_type)?;
             writer.write_compressed_int(data.len() as i32)?;
             writer.write_bytes(data)
         }
@@ -403,30 +383,23 @@ mod tests {
 
     #[test]
     fn test_roundtrip_canvas() {
-        let canvas = WzProperty::Canvas {
+        let canvas = WzProperty::Canvas(Box::new(crate::wz::properties::CanvasProperty {
             width: 4,
             height: 4,
             format: WzPngFormat::Bgra8888,
             scale: 0,
             properties: vec![("origin".into(), WzProperty::Vector { x: 0, y: 0 })],
-            png_data: crate::wz::properties::CanvasData::Loaded(vec![0x78, 0x9C, 0x01, 0x00, 0x00]), // minimal zlib
-        };
+            png_data: crate::wz::properties::BlobData::Loaded(vec![0x78, 0x9C, 0x01, 0x00, 0x00]),
+        }));
         let props = write_then_read(vec![("c".into(), canvas)]);
         match &props[0].1 {
-            WzProperty::Canvas {
-                width,
-                height,
-                format,
-                scale,
-                properties,
-                png_data,
-            } => {
-                assert_eq!(*width, 4);
-                assert_eq!(*height, 4);
-                assert_eq!(format.format_id(), WzPngFormat::Bgra8888.format_id());
-                assert_eq!(*scale, 0);
-                assert_eq!(properties.len(), 1);
-                assert_eq!(png_data.as_bytes(), &[0x78, 0x9C, 0x01, 0x00, 0x00]);
+            WzProperty::Canvas(c) => {
+                assert_eq!(c.width, 4);
+                assert_eq!(c.height, 4);
+                assert_eq!(c.format.format_id(), WzPngFormat::Bgra8888.format_id());
+                assert_eq!(c.scale, 0);
+                assert_eq!(c.properties.len(), 1);
+                assert_eq!(c.png_data.as_bytes(), &[0x78, 0x9C, 0x01, 0x00, 0x00]);
             }
             other => panic!("Expected Canvas, got {:?}", other),
         }
@@ -471,18 +444,16 @@ mod tests {
         wav[17] = 0; // extra_size high
         header.extend_from_slice(&wav);
 
-        let sound = WzProperty::Sound {
+        let sound = WzProperty::Sound(Box::new(crate::wz::properties::SoundProperty {
             duration_ms: 1000,
-            data: vec![0xFF, 0xFB, 0x90], // fake audio
+            data: vec![0xFF, 0xFB, 0x90].into(), // fake audio
             header: header.clone(),
-        };
+        }));
         let props = write_then_read(vec![("snd".into(), sound)]);
         match &props[0].1 {
-            WzProperty::Sound {
-                duration_ms, data, ..
-            } => {
-                assert_eq!(*duration_ms, 1000);
-                assert_eq!(data, &[0xFF, 0xFB, 0x90]);
+            WzProperty::Sound(s) => {
+                assert_eq!(s.duration_ms, 1000);
+                assert_eq!(s.data, [0xFF, 0xFB, 0x90]);
             }
             other => panic!("Expected Sound, got {:?}", other),
         }
@@ -498,21 +469,17 @@ mod tests {
         header[34] = 0x01;
         let payload = b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\xd2\x00".to_vec();
 
-        let sound = WzProperty::Sound {
+        let sound = WzProperty::Sound(Box::new(crate::wz::properties::SoundProperty {
             duration_ms: 168_081,
-            data: payload.clone(),
+            data: payload.clone().into(),
             header: header.clone(),
-        };
+        }));
         let props = write_then_read(vec![("Amorianchallenge".into(), sound)]);
         match &props[0].1 {
-            WzProperty::Sound {
-                duration_ms,
-                data,
-                header: got_header,
-            } => {
-                assert_eq!(*duration_ms, 168_081);
-                assert_eq!(got_header, &header);
-                assert_eq!(data, &payload);
+            WzProperty::Sound(s) => {
+                assert_eq!(s.duration_ms, 168_081);
+                assert_eq!(s.header, header);
+                assert_eq!(s.data, payload);
             }
             other => panic!("Expected Sound, got {:?}", other),
         }
@@ -531,10 +498,13 @@ mod tests {
     #[test]
     fn test_roundtrip_lua() {
         let lua_data = vec![0x1B, 0x4C, 0x75, 0x61]; // fake lua bytecode
-        let props = write_then_read(vec![("Script".into(), WzProperty::Lua(lua_data.clone()))]);
+        let props = write_then_read(vec![(
+            "Script".into(),
+            WzProperty::Lua(Box::new(lua_data.clone().into())),
+        )]);
         assert_eq!(props.len(), 1);
         match &props[0].1 {
-            WzProperty::Lua(data) => assert_eq!(data, &lua_data),
+            WzProperty::Lua(data) => assert_eq!(data.as_bytes(), lua_data.as_slice()),
             other => panic!("Expected Lua, got {:?}", other),
         }
     }
@@ -546,21 +516,17 @@ mod tests {
         let raw = vec![0xAA, 0xBB, 0xCC, 0xDD];
         let props = write_then_read(vec![(
             "rd".into(),
-            WzProperty::RawData {
+            WzProperty::RawData(Box::new(crate::wz::properties::RawDataProperty {
                 raw_type: 0,
                 properties: vec![],
-                data: raw.clone(),
-            },
+                data: raw.clone().into(),
+            })),
         )]);
         match &props[0].1 {
-            WzProperty::RawData {
-                raw_type,
-                properties,
-                data,
-            } => {
-                assert_eq!(*raw_type, 0);
-                assert!(properties.is_empty());
-                assert_eq!(data, &raw);
+            WzProperty::RawData(r) => {
+                assert_eq!(r.raw_type, 0);
+                assert!(r.properties.is_empty());
+                assert_eq!(r.data, raw);
             }
             other => panic!("Expected RawData, got {:?}", other),
         }
@@ -571,21 +537,17 @@ mod tests {
         let raw = vec![0x01, 0x02, 0x03];
         let props = write_then_read(vec![(
             "rd".into(),
-            WzProperty::RawData {
+            WzProperty::RawData(Box::new(crate::wz::properties::RawDataProperty {
                 raw_type: 1,
                 properties: vec![],
-                data: raw.clone(),
-            },
+                data: raw.clone().into(),
+            })),
         )]);
         match &props[0].1 {
-            WzProperty::RawData {
-                raw_type,
-                properties,
-                data,
-            } => {
-                assert_eq!(*raw_type, 1);
-                assert!(properties.is_empty());
-                assert_eq!(data, &raw);
+            WzProperty::RawData(r) => {
+                assert_eq!(r.raw_type, 1);
+                assert!(r.properties.is_empty());
+                assert_eq!(r.data, raw);
             }
             other => panic!("Expected RawData, got {:?}", other),
         }
@@ -596,26 +558,22 @@ mod tests {
         let raw = vec![0xDE, 0xAD];
         let props = write_then_read(vec![(
             "rd".into(),
-            WzProperty::RawData {
+            WzProperty::RawData(Box::new(crate::wz::properties::RawDataProperty {
                 raw_type: 1,
                 properties: vec![
                     ("w".into(), WzProperty::Int(100)),
                     ("h".into(), WzProperty::Int(200)),
                 ],
-                data: raw.clone(),
-            },
+                data: raw.clone().into(),
+            })),
         )]);
         match &props[0].1 {
-            WzProperty::RawData {
-                raw_type,
-                properties,
-                data,
-            } => {
-                assert_eq!(*raw_type, 1);
-                assert_eq!(properties.len(), 2);
-                assert_eq!(properties[0].1.as_int(), Some(100));
-                assert_eq!(properties[1].1.as_int(), Some(200));
-                assert_eq!(data, &raw);
+            WzProperty::RawData(r) => {
+                assert_eq!(r.raw_type, 1);
+                assert_eq!(r.properties.len(), 2);
+                assert_eq!(r.properties[0].1.as_int(), Some(100));
+                assert_eq!(r.properties[1].1.as_int(), Some(200));
+                assert_eq!(r.data, raw);
             }
             other => panic!("Expected RawData, got {:?}", other),
         }
@@ -626,28 +584,23 @@ mod tests {
     #[test]
     fn test_roundtrip_video() {
         let video_data = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02];
-        let video = WzProperty::Video {
+        let video = WzProperty::Video(Box::new(crate::wz::properties::VideoProperty {
             video_type: 2,
             properties: vec![("fps".into(), WzProperty::Int(30))],
             data_offset: 0,
             data_length: 0,
             mcv_header: None,
-            video_data: Some(video_data.clone()),
-        };
+            video_data: Some(video_data.clone().into()),
+        }));
         let props = write_then_read(vec![("vid".into(), video)]);
         match &props[0].1 {
-            WzProperty::Video {
-                video_type,
-                properties,
-                video_data,
-                ..
-            } => {
-                assert_eq!(*video_type, 2);
-                assert_eq!(properties.len(), 1);
-                assert_eq!(properties[0].1.as_int(), Some(30));
+            WzProperty::Video(v) => {
+                assert_eq!(v.video_type, 2);
+                assert_eq!(v.properties.len(), 1);
+                assert_eq!(v.properties[0].1.as_int(), Some(30));
                 assert_eq!(
-                    video_data.as_ref().unwrap(),
-                    &vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]
+                    v.video_data.as_ref().unwrap().as_bytes(),
+                    &[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]
                 );
             }
             other => panic!("Expected Video, got {:?}", other),

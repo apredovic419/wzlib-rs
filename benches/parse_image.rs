@@ -6,8 +6,8 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 
 use wzlib_rs::wz::image_writer::write_image;
 use wzlib_rs::{
-    parse_wz_image, parse_wz_image_lazy, CanvasData, WzBinaryReader, WzBinaryWriter, WzHeader,
-    WzPngFormat, WzProperty,
+    parse_wz_image, parse_wz_image_lazy, BlobData, CanvasProperty, WzBinaryReader, WzBinaryWriter,
+    WzHeader, WzPngFormat, WzProperty,
 };
 
 /// Serialize a synthetic IMG: `num_canvas` Canvas frames, each carrying a
@@ -16,7 +16,7 @@ fn build_image_bytes(num_canvas: usize, blob_size: usize) -> Vec<u8> {
     let blob = vec![0x5Au8; blob_size];
     let mut props = Vec::with_capacity(num_canvas);
     for i in 0..num_canvas {
-        let canvas = WzProperty::Canvas {
+        let canvas = WzProperty::Canvas(Box::new(CanvasProperty {
             width: 64,
             height: 64,
             format: WzPngFormat::Bgra8888,
@@ -26,8 +26,8 @@ fn build_image_bytes(num_canvas: usize, blob_size: usize) -> Vec<u8> {
                 ("delay".to_string(), WzProperty::Int(100)),
                 ("z".to_string(), WzProperty::Int(0)),
             ],
-            png_data: CanvasData::Loaded(blob.clone()),
-        };
+            png_data: BlobData::Loaded(blob.clone()),
+        }));
         props.push((i.to_string(), canvas));
     }
     let mut writer = WzBinaryWriter::new(Cursor::new(Vec::new()), [0; 4], WzHeader::dummy(0));

@@ -11,7 +11,9 @@ use std::io::{Read, Seek};
 use super::binary_reader::WzBinaryReader;
 use super::error::{WzError, WzResult};
 use super::keys::WzKey;
-use super::properties::{CanvasData, WzProperty};
+use super::properties::{
+    BlobData, CanvasProperty, RawDataProperty, SoundProperty, VideoProperty, WzProperty,
+};
 use super::types::WzPngFormat;
 use crate::crypto::{WZ_BMSCLASSIC_IV, WZ_GMSIV, WZ_MSEAIV};
 
@@ -82,26 +84,30 @@ pub fn parse_image<R: Read + Seek>(
         }
         0x01 => {
             let data = read_lua_data(reader)?;
-            Ok(vec![("Script".to_string(), WzProperty::Lua(data))])
+            Ok(vec![(
+                "Script".to_string(),
+                WzProperty::Lua(Box::new(data)),
+            )])
         }
         other => Err(WzError::InvalidImageHeader(other)),
     }
 }
 
-/// Like [`parse_image`], but Canvas `png_data` is stored as a zero-copy
-/// [`CanvasData::Ref`] into `src` rather than copied. `src` must be the exact
-/// byte buffer `reader` reads from (index 0 = reader position 0) and must outlive
-/// the returned property tree (the `Arc` co-owns it, so this is automatic).
+/// Like [`parse_image`], but binary payloads (`Canvas`, `Sound`, `RawData`,
+/// `Video`, and `Lua`) are stored as zero-copy [`BlobData::Ref`] slices into
+/// `src` rather than copied. `src` must be the exact byte buffer `reader` reads
+/// from (index 0 = reader position 0) and must outlive the returned property
+/// tree (the `Arc` co-owns it, so this is automatic).
 ///
-/// Use this when parsing large IMGs where most Canvas frames are never decoded:
-/// it avoids duplicating every frame's compressed pixels into the tree.
+/// Use this when parsing large IMGs where most binary payloads are never
+/// decoded: it avoids duplicating compressed pixels or audio into the tree.
 pub fn parse_image_lazy<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     src: std::sync::Arc<[u8]>,
 ) -> WzResult<Vec<(String, WzProperty)>> {
-    reader.lazy_canvas_src = Some(src);
+    reader.lazy_src = Some(src);
     let result = parse_image(reader);
-    reader.lazy_canvas_src = None;
+    reader.lazy_src = None;
     result
 }
 
@@ -111,8 +117,9 @@ pub fn parse_image_lazy<R: Read + Seek>(
 /// Each non-matching extended (`0x09`) sibling is skipped by reading its
 /// block-size prefix and seeking past it, so reaching a deep node in a large
 /// IMG parses only the nodes along `path` (plus a few seeks), not the entire
-/// tree. Canvas `png_data` on the matched node is stored lazily as
-/// [`CanvasData::Ref`] into `src`, same contract as [`parse_image_lazy`].
+/// tree. Binary payloads (`Canvas`, `Sound`, `RawData`, `Video`, `Lua`) on the
+/// matched subtree are stored lazily as [`BlobData::Ref`] into `src`, same
+/// contract as [`parse_image_lazy`].
 ///
 /// Returns `Ok(None)` when `path` is absent (a sibling name never matched, or a
 /// non-final component was a scalar/non-`Property` and so can't be descended).
@@ -125,9 +132,9 @@ pub fn parse_image_path_lazy<R: Read + Seek>(
     src: std::sync::Arc<[u8]>,
     path: &[&str],
 ) -> WzResult<Option<WzProperty>> {
-    reader.lazy_canvas_src = Some(src);
+    reader.lazy_src = Some(src);
     let result = parse_image_path(reader, path);
-    reader.lazy_canvas_src = None;
+    reader.lazy_src = None;
     result
 }
 
@@ -239,8 +246,8 @@ fn read_extended_tag<R: Read + Seek>(
     }
 }
 
-/// [`parse_image_path_lazy`] without the zero-copy canvas contract: Canvas
-/// `png_data` on the matched node is **copied** out of the reader, so the
+/// [`parse_image_path_lazy`] without the zero-copy blob contract: binary
+/// payloads on the matched subtree are **copied** out of the reader, so the
 /// reader does not have to be an in-memory buffer — a seekable file works, and
 /// only the bytes along `path` (plus the block-size seeks past siblings) are
 /// ever read.
@@ -598,13 +605,16 @@ fn parse_extended_property<R: Read + Seek>(
             } else {
                 Vec::new()
             };
-            let len = reader.read_compressed_int()? as usize;
-            let data = reader.read_bytes(len)?;
-            Ok(WzProperty::RawData {
+            let len = reader.read_compressed_int()?;
+            if len < 0 {
+                return Err(WzError::Custom(format!("Invalid RawData length: {}", len)));
+            }
+            let data = read_blob(reader, len as usize)?;
+            Ok(WzProperty::RawData(Box::new(RawDataProperty {
                 raw_type,
                 properties,
                 data,
-            })
+            })))
         }
 
         ExtendedTag::Video => {
@@ -613,8 +623,14 @@ fn parse_extended_property<R: Read + Seek>(
             let properties = read_optional_properties(reader, offset, has_props, ctx)?;
             let video_type = reader.read_u8()?;
             let data_len = reader.read_compressed_int()?;
+            if data_len < 0 {
+                return Err(WzError::Custom(format!(
+                    "Invalid Video data length: {}",
+                    data_len
+                )));
+            }
             let data_offset = reader.position()?;
-            let video_data = reader.read_bytes(data_len as usize)?;
+            let video_data = read_blob(reader, data_len as usize)?;
 
             let mcv_header = if video_data.len() >= 36 {
                 super::mcv::parse_mcv_header(&video_data[..36]).ok()
@@ -622,14 +638,14 @@ fn parse_extended_property<R: Read + Seek>(
                 None
             };
 
-            Ok(WzProperty::Video {
+            Ok(WzProperty::Video(Box::new(VideoProperty {
                 video_type,
                 properties,
                 data_offset,
                 data_length: data_len as u32,
                 mcv_header,
                 video_data: Some(video_data),
-            })
+            })))
         }
     }
 }
@@ -645,6 +661,33 @@ fn read_optional_properties<R: Read + Seek>(
         parse_property_list_ctx(reader, offset, ctx)
     } else {
         Ok(Vec::new())
+    }
+}
+
+fn read_blob<R: Read + Seek>(reader: &mut WzBinaryReader<R>, len: usize) -> WzResult<BlobData> {
+    if len == 0 {
+        return Ok(BlobData::Loaded(Vec::new()));
+    }
+    if let Some(src) = reader.lazy_src.clone() {
+        let offset = reader.position()? as usize;
+        let end = offset.checked_add(len).ok_or_else(|| {
+            WzError::Custom(format!(
+                "Blob range overflow: offset={}, len={}",
+                offset, len
+            ))
+        })?;
+        if end > src.len() {
+            return Err(WzError::Custom(format!(
+                "Blob data range {}..{} exceeds source buffer ({} bytes)",
+                offset,
+                end,
+                src.len()
+            )));
+        }
+        reader.seek(end as u64)?;
+        Ok(BlobData::Ref { src, offset, len })
+    } else {
+        Ok(BlobData::Loaded(reader.read_bytes(len)?))
     }
 }
 
@@ -673,28 +716,7 @@ fn parse_canvas_property<R: Read + Seek>(
         )));
     }
     let data_len = (raw_data_len - 1) as usize;
-    // Lazy mode: record an offset/len into the shared source buffer and skip the
-    // bytes, instead of copying them into the property tree.
-    let png_data = match reader.lazy_canvas_src.clone() {
-        Some(src) => {
-            let offset = reader.position()? as usize;
-            if offset + data_len > src.len() {
-                return Err(WzError::Custom(format!(
-                    "Canvas data range {}..{} exceeds source buffer ({} bytes)",
-                    offset,
-                    offset + data_len,
-                    src.len()
-                )));
-            }
-            reader.seek((offset + data_len) as u64)?;
-            CanvasData::Ref {
-                src,
-                offset,
-                len: data_len,
-            }
-        }
-        None => CanvasData::Loaded(reader.read_bytes(data_len)?),
-    };
+    let png_data = read_blob(reader, data_len)?;
 
     // The first compressed int (`format_low`) is the full pixel-codec id; the
     // second (`format_high`) is a scale exponent (`format2`), not part of the
@@ -704,14 +726,14 @@ fn parse_canvas_property<R: Read + Seek>(
     let format = WzPngFormat::from_combined(format_low.max(0) as u32);
     let scale = format_high.clamp(0, u8::MAX as i32) as u8;
 
-    Ok(WzProperty::Canvas {
+    Ok(WzProperty::Canvas(Box::new(CanvasProperty {
         width,
         height,
         format,
         scale,
         properties,
         png_data,
-    })
+    })))
 }
 
 const SOUND_HEADER_LEN: usize = 51; // 1B version + 16B majortype + 16B subtype + 2B flags + 16B formattype
@@ -790,18 +812,21 @@ fn parse_sound_property<R: Read + Seek>(
         Some(end) => declared_len.min(end.saturating_sub(audio_off) as usize),
         None => declared_len,
     };
-    let audio_data = reader.read_bytes(audio_len)?;
+    let audio_data = read_blob(reader, audio_len)?;
 
-    Ok(WzProperty::Sound {
+    Ok(WzProperty::Sound(Box::new(SoundProperty {
         duration_ms: duration,
         data: audio_data,
         header,
-    })
+    })))
 }
 
-fn read_lua_data<R: Read + Seek>(reader: &mut WzBinaryReader<R>) -> WzResult<Vec<u8>> {
-    let len = reader.read_compressed_int()? as usize;
-    reader.read_bytes(len)
+fn read_lua_data<R: Read + Seek>(reader: &mut WzBinaryReader<R>) -> WzResult<BlobData> {
+    let len = reader.read_compressed_int()?;
+    if len < 0 {
+        return Err(WzError::Custom(format!("Invalid Lua length: {}", len)));
+    }
+    read_blob(reader, len as usize)
 }
 
 #[cfg(test)]
@@ -887,7 +912,7 @@ mod tests {
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].0, "Script");
         if let WzProperty::Lua(ref d) = props[0].1 {
-            assert_eq!(d, lua_bytes);
+            assert_eq!(d.as_bytes(), lua_bytes);
         } else {
             panic!("Expected Lua property");
         }
@@ -1210,20 +1235,12 @@ mod tests {
 
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].0, "img");
-        if let WzProperty::Canvas {
-            width,
-            height,
-            format,
-            properties,
-            png_data,
-            ..
-        } = &props[0].1
-        {
-            assert_eq!(*width, 4);
-            assert_eq!(*height, 8);
-            assert_eq!(*format, WzPngFormat::Bgra8888);
-            assert!(properties.is_empty());
-            assert_eq!(png_data.as_bytes(), &png_payload[..]);
+        if let WzProperty::Canvas(c) = &props[0].1 {
+            assert_eq!(c.width, 4);
+            assert_eq!(c.height, 8);
+            assert_eq!(c.format, WzPngFormat::Bgra8888);
+            assert!(c.properties.is_empty());
+            assert_eq!(c.png_data.as_bytes(), &png_payload[..]);
         } else {
             panic!("Expected Canvas, got {:?}", props[0].1);
         }
@@ -1258,20 +1275,13 @@ mod tests {
         let mut reader = make_reader(data);
         let props = parse_image(&mut reader).unwrap();
 
-        if let WzProperty::Canvas {
-            width,
-            height,
-            format,
-            properties,
-            ..
-        } = &props[0].1
-        {
-            assert_eq!(*width, 16);
-            assert_eq!(*height, 16);
-            assert_eq!(*format, WzPngFormat::Bgra4444);
-            assert_eq!(properties.len(), 1);
-            assert_eq!(properties[0].0, "delay");
-            assert_eq!(properties[0].1.as_int(), Some(100));
+        if let WzProperty::Canvas(c) = &props[0].1 {
+            assert_eq!(c.width, 16);
+            assert_eq!(c.height, 16);
+            assert_eq!(c.format, WzPngFormat::Bgra4444);
+            assert_eq!(c.properties.len(), 1);
+            assert_eq!(c.properties[0].0, "delay");
+            assert_eq!(c.properties[0].1.as_int(), Some(100));
         } else {
             panic!("Expected Canvas");
         }
@@ -1306,31 +1316,26 @@ mod tests {
         let lazy = parse_image_lazy(&mut reader, src.clone()).unwrap();
 
         let eager_png = match &eager[0].1 {
-            WzProperty::Canvas { png_data, .. } => png_data,
+            WzProperty::Canvas(c) => &c.png_data,
             _ => panic!("Expected Canvas"),
         };
         match &lazy[0].1 {
-            WzProperty::Canvas {
-                png_data,
-                width,
-                height,
-                ..
-            } => {
-                assert_eq!(*width, 4);
-                assert_eq!(*height, 8);
+            WzProperty::Canvas(c) => {
+                assert_eq!(c.width, 4);
+                assert_eq!(c.height, 8);
                 // Lazy must be a zero-copy Ref, not an owned copy.
                 assert!(
-                    matches!(png_data, CanvasData::Ref { .. }),
-                    "lazy parse should produce CanvasData::Ref"
+                    matches!(c.png_data, BlobData::Ref { .. }),
+                    "lazy parse should produce BlobData::Ref"
                 );
                 // The Ref must point at the same bytes within the shared buffer.
-                assert_eq!(png_data.as_bytes(), &png_payload[..]);
-                assert_eq!(png_data.as_bytes(), eager_png.as_bytes());
-                if let CanvasData::Ref {
+                assert_eq!(c.png_data.as_bytes(), &png_payload[..]);
+                assert_eq!(c.png_data.as_bytes(), eager_png.as_bytes());
+                if let BlobData::Ref {
                     src: ref_src,
                     offset,
                     len,
-                } = png_data
+                } = &c.png_data
                 {
                     assert!(
                         Arc::ptr_eq(ref_src, &src),
@@ -1389,17 +1394,14 @@ mod tests {
 
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].0, "snd");
-        if let WzProperty::Sound {
-            duration_ms,
-            data,
-            header,
-            ..
-        } = &props[0].1
-        {
-            assert_eq!(*duration_ms, 100);
-            assert_eq!(data, &audio_data);
+        if let WzProperty::Sound(s) = &props[0].1 {
+            assert_eq!(s.duration_ms, 100);
+            assert_eq!(s.data, audio_data);
             // header = sound_header(51) + unk1(1) + wav_format(wav_format_len)
-            assert_eq!(header.len(), SOUND_HEADER_LEN + 1 + wav_format_len as usize);
+            assert_eq!(
+                s.header.len(),
+                SOUND_HEADER_LEN + 1 + wav_format_len as usize
+            );
         } else {
             panic!("Expected Sound, got {:?}", props[0].1);
         }
@@ -1425,17 +1427,11 @@ mod tests {
         let mut reader = make_reader(data);
         let props = parse_image(&mut reader).unwrap();
 
-        if let WzProperty::Sound {
-            duration_ms,
-            data,
-            header,
-            ..
-        } = &props[0].1
-        {
-            assert_eq!(*duration_ms, 50);
-            assert_eq!(data, &audio_data);
+        if let WzProperty::Sound(s) = &props[0].1 {
+            assert_eq!(s.duration_ms, 50);
+            assert_eq!(s.data, audio_data);
             // header = 51 bytes + 1 byte unk1 + 0 wav_format bytes
-            assert_eq!(header.len(), SOUND_HEADER_LEN + 1);
+            assert_eq!(s.header.len(), SOUND_HEADER_LEN + 1);
         } else {
             panic!("Expected Sound");
         }
@@ -1483,16 +1479,16 @@ mod tests {
         let props = parse_image(&mut reader).unwrap();
         assert_eq!(props.len(), 2);
         match &props[0].1 {
-            WzProperty::Sound { data, header, .. } => {
-                assert_eq!(header.len(), 82);
-                assert_eq!(data, &first_audio);
+            WzProperty::Sound(s) => {
+                assert_eq!(s.header.len(), 82);
+                assert_eq!(s.data, first_audio);
             }
             other => panic!("Expected Sound for first, got {:?}", other),
         }
         match &props[1].1 {
-            WzProperty::Sound { data, header, .. } => {
-                assert_eq!(header.len(), 70);
-                assert_eq!(data, &second_audio);
+            WzProperty::Sound(s) => {
+                assert_eq!(s.header.len(), 70);
+                assert_eq!(s.data, second_audio);
             }
             other => panic!("Expected Sound for last, got {:?}", other),
         }
@@ -1500,14 +1496,16 @@ mod tests {
         // Targeted path parse (both eager and lazy) on both first and EOF-adjacent last node
         let mut reader = make_reader(img.clone());
         let found_first = parse_image_path(&mut reader, &["first"]).unwrap().unwrap();
-        assert!(matches!(found_first, WzProperty::Sound { data, .. } if data == first_audio));
+        assert!(matches!(found_first, WzProperty::Sound(ref s) if s.data == first_audio));
 
         let src: std::sync::Arc<[u8]> = std::sync::Arc::from(img.into_boxed_slice());
         let mut reader = make_reader(src.to_vec());
         let found_last = parse_image_path_lazy(&mut reader, src, &["last"])
             .unwrap()
             .unwrap();
-        assert!(matches!(found_last, WzProperty::Sound { data, .. } if data == second_audio));
+        assert!(
+            matches!(found_last, WzProperty::Sound(ref s) if s.data == second_audio && s.data.is_lazy())
+        );
     }
 
     #[test]
@@ -1547,15 +1545,11 @@ mod tests {
         let props = parse_image(&mut reader).unwrap();
         assert_eq!(props.len(), 2);
         match &props[0].1 {
-            WzProperty::Sound {
-                duration_ms,
-                data,
-                header,
-            } => {
-                assert_eq!(*duration_ms, 168_081);
-                assert_eq!(header.len(), SOUND_HEADER_LEN);
-                assert_eq!(header, &sound_header);
-                assert_eq!(data, &audio_data);
+            WzProperty::Sound(s) => {
+                assert_eq!(s.duration_ms, 168_081);
+                assert_eq!(s.header.len(), SOUND_HEADER_LEN);
+                assert_eq!(s.header, sound_header);
+                assert_eq!(s.data, audio_data);
             }
             other => panic!("Expected Sound, got {:?}", other),
         }
@@ -1816,6 +1810,80 @@ mod tests {
                 "truncated IMG at len={len}/{} must not silently return Ok(None)",
                 data.len()
             );
+        }
+    }
+
+    #[test]
+    fn test_parse_image_lazy_zero_copy_rawdata_video_lua() {
+        let tree = vec![
+            (
+                "raw".into(),
+                WzProperty::RawData(Box::new(RawDataProperty {
+                    raw_type: 1,
+                    properties: vec![("k".into(), WzProperty::Int(9))],
+                    data: vec![0xDE, 0xAD, 0xBE, 0xEF].into(),
+                })),
+            ),
+            (
+                "vid".into(),
+                WzProperty::Video(Box::new(VideoProperty {
+                    video_type: 2,
+                    properties: vec![],
+                    data_offset: 0,
+                    data_length: 0,
+                    mcv_header: None,
+                    video_data: Some(vec![1, 2, 3, 4, 5].into()),
+                })),
+            ),
+        ];
+        let mut writer = crate::wz::binary_writer::WzBinaryWriter::new(
+            std::io::Cursor::new(Vec::new()),
+            [0; 4],
+            dummy_header(0),
+        );
+        crate::wz::image_writer::write_image(&mut writer, &tree).unwrap();
+        let bytes = writer.into_inner().into_inner();
+        let src: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes.as_slice());
+
+        let mut reader = make_reader(bytes);
+        let parsed = parse_image_lazy(&mut reader, src).unwrap();
+        match &parsed[0].1 {
+            WzProperty::RawData(r) => {
+                assert!(r.data.is_lazy());
+                assert_eq!(r.data, [0xDE, 0xAD, 0xBE, 0xEF]);
+            }
+            other => panic!("Expected RawData, got {:?}", other),
+        }
+        match &parsed[1].1 {
+            WzProperty::Video(v) => {
+                let vd = v.video_data.as_ref().unwrap();
+                assert!(vd.is_lazy());
+                assert_eq!(*vd, [1, 2, 3, 4, 5]);
+            }
+            other => panic!("Expected Video, got {:?}", other),
+        }
+
+        // Lua image lazy parse
+        let lua_tree = vec![(
+            "Script".into(),
+            WzProperty::Lua(Box::new(vec![0x1B, 0x4C, 0x75, 0x61].into())),
+        )];
+        let mut writer = crate::wz::binary_writer::WzBinaryWriter::new(
+            std::io::Cursor::new(Vec::new()),
+            [0; 4],
+            dummy_header(0),
+        );
+        crate::wz::image_writer::write_image(&mut writer, &lua_tree).unwrap();
+        let lua_bytes = writer.into_inner().into_inner();
+        let lua_src: std::sync::Arc<[u8]> = std::sync::Arc::from(lua_bytes.as_slice());
+        let mut reader = make_reader(lua_bytes);
+        let parsed_lua = parse_image_lazy(&mut reader, lua_src).unwrap();
+        match &parsed_lua[0].1 {
+            WzProperty::Lua(b) => {
+                assert!(b.is_lazy());
+                assert_eq!(b.as_bytes(), &[0x1B, 0x4C, 0x75, 0x61]);
+            }
+            other => panic!("Expected Lua, got {:?}", other),
         }
     }
 }

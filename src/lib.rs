@@ -29,7 +29,9 @@ pub use wz::ms_file::{
     build_ms_file, decrypt_entry_data, encrypt_entry_data, parse_ms_file, MsEntry, MsParsedFile,
     MsSaveEntry, MsVersion,
 };
-pub use wz::properties::{CanvasData, WzProperty};
+pub use wz::properties::{
+    BlobData, CanvasData, CanvasProperty, RawDataProperty, SoundProperty, VideoProperty, WzProperty,
+};
 pub use wz::types::WzMapleVersion;
 pub use wz::types::WzPngFormat;
 pub use wz::xml::{export_wz_xml, import_wz_xml, XmlMode};

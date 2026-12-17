@@ -11,7 +11,9 @@ use base64::Engine as _;
 use crate::image;
 use crate::image::encode as image_encode;
 use crate::wz::error::{WzError, WzResult};
-use crate::wz::properties::{CanvasData, WzProperty};
+use crate::wz::properties::{
+    BlobData, CanvasProperty, RawDataProperty, SoundProperty, VideoProperty, WzProperty,
+};
 use crate::wz::types::WzPngFormat;
 
 // ── Public types ─────────────────────────────────────────────────────
@@ -158,39 +160,32 @@ fn write_prop(out: &mut String, name: &str, prop: &WzProperty, mode: &XmlMode, d
                 out.push_str("</imgdir>\n");
             }
         }
-        WzProperty::Canvas {
-            width,
-            height,
-            format,
-            scale,
-            properties,
-            png_data,
-        } => {
+        WzProperty::Canvas(c) => {
             indent(out, depth);
             out.push_str("<canvas name=\"");
             xml_escape_into(out, name);
             out.push_str("\" width=\"");
-            out.push_str(&width.to_string());
+            out.push_str(&c.width.to_string());
             out.push_str("\" height=\"");
-            out.push_str(&height.to_string());
+            out.push_str(&c.height.to_string());
             out.push_str("\"");
             if let XmlMode::WithBinaryData = mode {
                 // Decode WZ pixels → RGBA8888 → standard PNG (HaRepacker-compatible).
                 // The exported PNG is full-resolution (scale already applied), so
                 // re-import yields a scale-0 canvas carrying the same image.
                 if let Ok(png_bytes) =
-                    canvas_to_standard_png(*width, *height, *scale, *format, png_data)
+                    canvas_to_standard_png(c.width, c.height, c.scale, c.format, &c.png_data)
                 {
                     out.push_str(" basedata=\"");
                     out.push_str(&base64::engine::general_purpose::STANDARD.encode(&png_bytes));
                     out.push_str("\"");
                 }
             }
-            if properties.is_empty() {
+            if c.properties.is_empty() {
                 out.push_str("/>\n");
             } else {
                 out.push_str(">\n");
-                for (child_name, child_prop) in properties {
+                for (child_name, child_prop) in &c.properties {
                     write_prop(out, child_name, child_prop, mode, depth + 1);
                 }
                 indent(out, depth);
@@ -212,19 +207,15 @@ fn write_prop(out: &mut String, name: &str, prop: &WzProperty, mode: &XmlMode, d
                 out.push_str("</convex>\n");
             }
         }
-        WzProperty::Sound {
-            duration_ms,
-            header,
-            data,
-        } => {
+        WzProperty::Sound(s) => {
             indent(out, depth);
             out.push_str("<sound name=\"");
             xml_escape_into(out, name);
             out.push_str("\"");
             if let XmlMode::WithBinaryData = mode {
-                let blob = pack_sound_blob(header, data);
+                let blob = pack_sound_blob(&s.header, &s.data);
                 out.push_str(" duration=\"");
-                out.push_str(&duration_ms.to_string());
+                out.push_str(&s.duration_ms.to_string());
                 out.push_str("\" basedata=\"");
                 out.push_str(&base64::engine::general_purpose::STANDARD.encode(&blob));
                 out.push_str("\"");
@@ -238,58 +229,49 @@ fn write_prop(out: &mut String, name: &str, prop: &WzProperty, mode: &XmlMode, d
             out.push_str("\"");
             if let XmlMode::WithBinaryData = mode {
                 out.push_str(" basedata=\"");
-                out.push_str(&base64::engine::general_purpose::STANDARD.encode(data));
+                out.push_str(&base64::engine::general_purpose::STANDARD.encode(data.as_bytes()));
                 out.push_str("\"");
             }
             out.push_str("/>\n");
         }
-        WzProperty::RawData {
-            raw_type,
-            properties,
-            data,
-        } => {
+        WzProperty::RawData(r) => {
             indent(out, depth);
             out.push_str("<rawdata name=\"");
             xml_escape_into(out, name);
             out.push_str("\" type=\"");
-            out.push_str(&raw_type.to_string());
+            out.push_str(&r.raw_type.to_string());
             out.push_str("\"");
             if let XmlMode::WithBinaryData = mode {
                 out.push_str(" basedata=\"");
-                out.push_str(&base64::engine::general_purpose::STANDARD.encode(data));
+                out.push_str(&base64::engine::general_purpose::STANDARD.encode(&r.data));
                 out.push_str("\"");
             }
-            if properties.is_empty() {
+            if r.properties.is_empty() {
                 out.push_str("/>\n");
             } else {
                 out.push_str(">\n");
-                for (child_name, child_prop) in properties {
+                for (child_name, child_prop) in &r.properties {
                     write_prop(out, child_name, child_prop, mode, depth + 1);
                 }
                 indent(out, depth);
                 out.push_str("</rawdata>\n");
             }
         }
-        WzProperty::Video {
-            video_type,
-            properties,
-            data_length,
-            ..
-        } => {
+        WzProperty::Video(v) => {
             // Video binary data is always omitted — it's too large and rarely useful
             indent(out, depth);
             out.push_str("<video name=\"");
             xml_escape_into(out, name);
             out.push_str("\" type=\"");
-            out.push_str(&video_type.to_string());
+            out.push_str(&v.video_type.to_string());
             out.push_str("\" dataLength=\"");
-            out.push_str(&data_length.to_string());
+            out.push_str(&v.data_length.to_string());
             out.push_str("\"");
-            if properties.is_empty() {
+            if v.properties.is_empty() {
                 out.push_str("/>\n");
             } else {
                 out.push_str(">\n");
-                for (child_name, child_prop) in properties {
+                for (child_name, child_prop) in &v.properties {
                     write_prop(out, child_name, child_prop, mode, depth + 1);
                 }
                 indent(out, depth);
@@ -377,15 +359,15 @@ pub fn import_wz_xml(xml: &str) -> WzResult<(String, Vec<(String, WzProperty)>)>
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let (format, png_data) = canvas_from_basedata(attrs, width, height);
-                Some(WzProperty::Canvas {
+                Some(WzProperty::Canvas(Box::new(CanvasProperty {
                     width,
                     height,
                     format,
                     // XML basedata is a full-resolution PNG; no scale needed.
                     scale: 0,
                     properties: Vec::new(),
-                    png_data: CanvasData::Loaded(png_data),
-                })
+                    png_data: BlobData::Loaded(png_data),
+                })))
             }
             "convex" => Some(WzProperty::Convex { points: Vec::new() }),
             "sound" => {
@@ -394,21 +376,23 @@ pub fn import_wz_xml(xml: &str) -> WzResult<(String, Vec<(String, WzProperty)>)>
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let (header, data) = unpack_sound_from_attrs(attrs);
-                Some(WzProperty::Sound {
+                Some(WzProperty::Sound(Box::new(SoundProperty {
                     duration_ms,
                     header,
-                    data,
-                })
+                    data: BlobData::Loaded(data),
+                })))
             }
-            "lua" => Some(WzProperty::Lua(decode_b64_attr(attrs, "basedata"))),
+            "lua" => Some(WzProperty::Lua(Box::new(BlobData::Loaded(
+                decode_b64_attr(attrs, "basedata"),
+            )))),
             "rawdata" => {
                 let raw_type = attrs.get("type").and_then(|s| s.parse().ok()).unwrap_or(0);
                 let data = decode_b64_attr(attrs, "basedata");
-                Some(WzProperty::RawData {
+                Some(WzProperty::RawData(Box::new(RawDataProperty {
                     raw_type,
                     properties: Vec::new(),
-                    data,
-                })
+                    data: BlobData::Loaded(data),
+                })))
             }
             "video" => {
                 let video_type = attrs.get("type").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -416,14 +400,14 @@ pub fn import_wz_xml(xml: &str) -> WzResult<(String, Vec<(String, WzProperty)>)>
                     .get("dataLength")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
-                Some(WzProperty::Video {
+                Some(WzProperty::Video(Box::new(VideoProperty {
                     video_type,
                     properties: Vec::new(),
                     data_offset: 0,
                     data_length,
                     mcv_header: None,
                     video_data: None,
-                })
+                })))
             }
             _ => None,
         }
@@ -572,14 +556,14 @@ pub fn import_wz_xml(xml: &str) -> WzResult<(String, Vec<(String, WzProperty)>)>
                             png_data,
                         } => (
                             name,
-                            WzProperty::Canvas {
+                            WzProperty::Canvas(Box::new(CanvasProperty {
                                 width,
                                 height,
                                 format,
                                 scale: 0,
                                 properties: children,
-                                png_data: CanvasData::Loaded(png_data),
-                            },
+                                png_data: BlobData::Loaded(png_data),
+                            })),
                         ),
                         Frame::Convex { name } => (name, WzProperty::Convex { points: children }),
                         Frame::RawData {
@@ -588,11 +572,11 @@ pub fn import_wz_xml(xml: &str) -> WzResult<(String, Vec<(String, WzProperty)>)>
                             data,
                         } => (
                             name,
-                            WzProperty::RawData {
+                            WzProperty::RawData(Box::new(RawDataProperty {
                                 raw_type,
                                 properties: children,
-                                data,
-                            },
+                                data: BlobData::Loaded(data),
+                            })),
                         ),
                         Frame::Video {
                             name,
@@ -600,14 +584,14 @@ pub fn import_wz_xml(xml: &str) -> WzResult<(String, Vec<(String, WzProperty)>)>
                             data_length,
                         } => (
                             name,
-                            WzProperty::Video {
+                            WzProperty::Video(Box::new(VideoProperty {
                                 video_type,
                                 properties: children,
                                 data_offset: 0,
                                 data_length,
                                 mcv_header: None,
                                 video_data: None,
-                            },
+                            })),
                         ),
                     };
 
@@ -898,28 +882,22 @@ mod tests {
             (r#" format="2050""#, WzPngFormat::Bgra8888),
             (r#" format="dxt""#, WzPngFormat::Bgra8888),
         ] {
-            let WzProperty::Canvas {
-                format, png_data, ..
-            } = import_one_canvas(attr)
-            else {
+            let WzProperty::Canvas(c) = import_one_canvas(attr) else {
                 panic!("expected Canvas");
             };
-            assert_eq!(format, want, "attr {attr:?}");
-            let raw = image::decompress_png_data(png_data.as_bytes(), None).unwrap();
+            assert_eq!(c.format, want, "attr {attr:?}");
+            let raw = image::decompress_png_data(c.png_data.as_bytes(), None).unwrap();
             assert_eq!(raw.len(), want.raw_data_size(2, 1), "attr {attr:?}");
         }
     }
 
     #[test]
     fn test_import_bgra4444_decodes_back() {
-        let WzProperty::Canvas {
-            format, png_data, ..
-        } = import_one_canvas(r#" format="1""#)
-        else {
+        let WzProperty::Canvas(c) = import_one_canvas(r#" format="1""#) else {
             panic!("expected Canvas");
         };
-        let raw = image::decompress_png_data(png_data.as_bytes(), None).unwrap();
-        let rgba = image::decode_pixels(&raw, 2, 1, format).unwrap();
+        let raw = image::decompress_png_data(c.png_data.as_bytes(), None).unwrap();
+        let rgba = image::decode_pixels(&raw, 2, 1, c.format).unwrap();
         // 4-bit channels: 255 stays 255, 128 rounds to level 8 -> 0x88.
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         assert_eq!(&rgba[4..], &[0, 0, 255, 0x88]);
@@ -1004,14 +982,14 @@ mod tests {
 
         let props = vec![(
             "img".to_string(),
-            WzProperty::Canvas {
+            WzProperty::Canvas(Box::new(CanvasProperty {
                 width: 2,
                 height: 1,
                 format: WzPngFormat::Bgra8888,
                 scale: 0,
                 properties: vec![("origin".to_string(), WzProperty::Vector { x: 5, y: 10 })],
-                png_data: CanvasData::Loaded(png_data),
-            },
+                png_data: BlobData::Loaded(png_data),
+            })),
         )];
         let xml = export_wz_xml("test.img", &props, &XmlMode::WithBinaryData);
         // No format attribute — HaRepacker-compatible
@@ -1028,23 +1006,15 @@ mod tests {
 
         // Roundtrip: import → Canvas preserved
         let (_, imported) = import_wz_xml(&xml).unwrap();
-        if let WzProperty::Canvas {
-            width,
-            height,
-            format,
-            properties,
-            png_data: got_png,
-            ..
-        } = &imported[0].1
-        {
-            assert_eq!(*width, 2);
-            assert_eq!(*height, 1);
+        if let WzProperty::Canvas(c) = &imported[0].1 {
+            assert_eq!(c.width, 2);
+            assert_eq!(c.height, 1);
             // After roundtrip, stored as Bgra8888 (canonical import format)
-            assert_eq!(*format, WzPngFormat::Bgra8888);
+            assert_eq!(c.format, WzPngFormat::Bgra8888);
             // png_data is non-empty and zlib-compressed
-            assert!(!got_png.is_empty());
-            assert_eq!(got_png[0], 0x78, "roundtrip png_data should be zlib");
-            assert_eq!(properties.len(), 1);
+            assert!(!c.png_data.is_empty());
+            assert_eq!(c.png_data[0], 0x78, "roundtrip png_data should be zlib");
+            assert_eq!(c.properties.len(), 1);
         } else {
             panic!("Expected Canvas");
         }
