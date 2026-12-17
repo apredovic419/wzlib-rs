@@ -19,19 +19,23 @@ pub const WZ_TYPE_RAW_DATA: &str = "RawData";
 pub const WZ_TYPE_VIDEO: &str = "Canvas#Video";
 
 pub mod binary_reader;
+#[cfg(feature = "write")]
 pub mod binary_writer;
 pub mod directory;
 pub mod error;
 pub mod file;
 pub mod header;
 pub mod image;
+#[cfg(feature = "write")]
 pub mod image_writer;
 pub mod keys;
 pub mod list_file;
 pub mod mcv;
+#[cfg(feature = "ms")]
 pub mod ms_file;
 pub mod properties;
 pub mod types;
+#[cfg(feature = "xml")]
 pub mod xml;
 
 #[cfg(test)]

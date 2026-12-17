@@ -4,6 +4,7 @@
 //! Decoders output RGBA8888; encoders accept RGBA8888 and produce WZ-native formats.
 
 pub mod dxt;
+#[cfg(feature = "write")]
 pub mod encode;
 pub mod pixel;
 

@@ -192,6 +192,7 @@ impl WzFile {
         ))
     }
 
+    #[cfg(feature = "write")]
     pub fn save(&mut self) -> WzResult<Vec<u8>> {
         let mut image_data_buf = Vec::new();
         self.directory
@@ -202,6 +203,7 @@ impl WzFile {
     /// Phases 2–3: compute offsets and write the final WZ file.
     /// `image_data` slices must be in depth-first traversal order matching the directory,
     /// and each image's `size`/`checksum` must be set.
+    #[cfg(feature = "write")]
     pub fn save_with_image_data(&mut self, image_data: &[&[u8]]) -> WzResult<Vec<u8>> {
         let iv = self.iv;
 
@@ -257,11 +259,13 @@ impl WzFile {
     }
 }
 
+#[cfg(feature = "write")]
 pub fn save_hotfix_data_wz(properties: &[(String, WzProperty)], iv: [u8; 4]) -> WzResult<Vec<u8>> {
     save_hotfix_data_wz_with_user_key(properties, iv, None)
 }
 
 /// Save a hotfix Data.wz file with an optional custom user key.
+#[cfg(feature = "write")]
 pub fn save_hotfix_data_wz_with_user_key(
     properties: &[(String, WzProperty)],
     iv: [u8; 4],
@@ -441,6 +445,7 @@ fn check_and_get_version_hash(wz_version_header: u16, patch_version: i16) -> u32
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "write")]
     use super::super::types::WzDirectoryType;
     use super::*;
 
@@ -573,6 +578,7 @@ mod tests {
 
     // ── save_hotfix_data_wz roundtrip ────────────────────────────────
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_save_hotfix_roundtrip() {
         let props = vec![
@@ -635,6 +641,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_parse_directory_only_stub_returns_directories() {
         let version = 1i16;
@@ -706,6 +713,7 @@ mod tests {
 
     // ── WzFile::save roundtrip ───────────────────────────────────────
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_wz_file_save_roundtrip() {
         use crate::wz::directory::{WzDirectoryEntry, WzImageEntry};
@@ -772,6 +780,7 @@ mod tests {
 
     // ── Save with duplicate image names across subdirectories ─────
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_wz_file_save_duplicate_names_no_gap() {
         use crate::wz::directory::{WzDirectoryEntry, WzImageEntry};
@@ -879,6 +888,7 @@ mod tests {
 
     // ── Hybrid IV preservation ───────────────────────────────────────
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_hybrid_iv_save_roundtrip() {
         use crate::crypto::{WZ_BMSCLASSIC_IV, WZ_GMSIV};

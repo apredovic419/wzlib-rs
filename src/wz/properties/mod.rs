@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::wz::mcv::McvHeader;
@@ -129,19 +130,22 @@ impl<const N: usize> PartialEq<&[u8; N]> for BlobData {
 
 // Serializes identically to the old `Vec<u8>` field (a byte sequence); always
 // deserializes back into the owned `Loaded` form.
+#[cfg(feature = "serde")]
 impl Serialize for BlobData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.as_bytes().serialize(serializer)
     }
 }
 
+#[cfg(feature = "serde")]
 impl<'de> Deserialize<'de> for BlobData {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(BlobData::Loaded(Vec::<u8>::deserialize(deserializer)?))
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct CanvasProperty {
     pub width: i32,
     pub height: i32,
@@ -150,33 +154,36 @@ pub struct CanvasProperty {
     /// `(width >> scale) × (height >> scale)` and must be nearest-neighbor
     /// upscaled to `(width, height)`. Almost always 0. See
     /// [`crate::image::decode_canvas_pixels`].
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub scale: u8,
     pub properties: Vec<(String, WzProperty)>,
     pub png_data: BlobData,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SoundProperty {
     pub duration_ms: i32,
     pub data: BlobData,
     pub header: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RawDataProperty {
     pub raw_type: u8,
     pub properties: Vec<(String, WzProperty)>,
     pub data: BlobData,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct VideoProperty {
     pub video_type: u8,
     pub properties: Vec<(String, WzProperty)>,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub data_offset: u64,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub data_length: u32,
     pub mcv_header: Option<McvHeader>,
     pub video_data: Option<BlobData>,
@@ -184,7 +191,8 @@ pub struct VideoProperty {
 
 // Heavy payload variants are boxed so `size_of::<WzProperty>() <= 32` bytes
 // and scalar/string/subproperty trees do not pay for Canvas/Video fields.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum WzProperty {
     Null,           // 0x00
     Short(i16),     // 0x02
@@ -385,6 +393,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn test_boxed_variants_serde_wire_compat() {
         let canvas = WzProperty::Canvas(Box::new(CanvasProperty {

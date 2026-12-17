@@ -3,8 +3,10 @@
 //! A WZ file contains a tree of directories and images.
 //! Each directory entry has a type (1-4), name, size, checksum, and offset.
 
+#[cfg(feature = "write")]
 use std::collections::HashSet;
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use super::binary_reader::WzBinaryReader;
@@ -12,36 +14,38 @@ use super::error::{WzError, WzResult};
 use super::properties::WzProperty;
 use super::types::WzDirectoryType;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct WzDirectoryEntry {
     pub name: String,
     pub size: i32,
     pub checksum: i32,
     pub offset: u64,
     pub entry_type: u8,
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub offset_size: u32,
     pub subdirectories: Vec<WzDirectoryEntry>,
     pub images: Vec<WzImageEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct WzImageEntry {
     pub name: String,
     pub size: i32,
     pub checksum: i32,
     pub offset: u64,
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub properties: Option<Vec<(String, WzProperty)>>,
     /// Pre-serialized image bytes. When set by the Python bindings for
     /// unmodified images, `generate_data` copies these directly instead
     /// of re-parsing + re-serializing the original file bytes.
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub raw_data: Option<Vec<u8>>,
     /// Per-image IV detected during parsing (hybrid WZ files may encrypt
     /// different images with different keys). Falls back to the directory
     /// IV when `None`.
-    #[serde(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub iv: Option<[u8; 4]>,
 }
 
@@ -179,6 +183,7 @@ impl WzDirectoryEntry {
     // ── Writing ──────────────────────────────────────────────────────
 
     // Phase 1 of three-phase save (see WzFile::save)
+    #[cfg(feature = "write")]
     pub fn generate_data(
         &mut self,
         iv: [u8; 4],
@@ -220,6 +225,7 @@ impl WzDirectoryEntry {
         Ok(())
     }
 
+    #[cfg(feature = "write")]
     fn measure_entry_table_size(&self, string_cache: &mut HashSet<String>) -> u32 {
         let entry_count = self.images.len() + self.subdirectories.len();
         let mut size = compressed_int_size(entry_count as i32);
@@ -253,11 +259,13 @@ impl WzDirectoryEntry {
 
     /// Computes `offset_size` for every directory in the tree, simulating
     /// the same string-caching order as `save_directory()`.
+    #[cfg(feature = "write")]
     pub fn compute_all_offset_sizes(&mut self) {
         let mut cache = HashSet::new();
         self.compute_offset_sizes_recursive(&mut cache);
     }
 
+    #[cfg(feature = "write")]
     fn compute_offset_sizes_recursive(&mut self, cache: &mut HashSet<String>) {
         self.offset_size = self.measure_entry_table_size(cache);
         for subdir in &mut self.subdirectories {
@@ -266,6 +274,7 @@ impl WzDirectoryEntry {
     }
 
     // Phase 2a of three-phase save
+    #[cfg(feature = "write")]
     pub fn get_offsets(&mut self, cur_offset: u32) -> u32 {
         self.offset = cur_offset as u64;
         let mut next = cur_offset + self.offset_size;
@@ -276,6 +285,7 @@ impl WzDirectoryEntry {
     }
 
     // Phase 2b of three-phase save
+    #[cfg(feature = "write")]
     pub fn get_img_offsets(&mut self, cur_offset: u32) -> u32 {
         let mut next = cur_offset;
         for img in &mut self.images {
@@ -289,6 +299,7 @@ impl WzDirectoryEntry {
     }
 
     // Phase 3 of three-phase save
+    #[cfg(feature = "write")]
     pub fn save_directory<W: std::io::Write + std::io::Seek>(
         &self,
         writer: &mut super::binary_writer::WzBinaryWriter<W>,
@@ -318,6 +329,7 @@ impl WzDirectoryEntry {
     }
 
     // Expects blobs in depth-first order: images first, then subdirectories.
+    #[cfg(feature = "write")]
     pub fn attach_image_data(&mut self, blobs: &[&[u8]]) -> WzResult<usize> {
         let mut consumed = 0;
         for img in &mut self.images {
@@ -347,6 +359,7 @@ pub fn compute_image_checksum(data: &[u8]) -> i32 {
 
 // ── Size estimation helpers ──────────────────────────────────────────
 
+#[cfg(feature = "write")]
 fn compressed_int_size(val: i32) -> usize {
     if (-127..=127).contains(&val) && val != -128 {
         1
@@ -355,6 +368,7 @@ fn compressed_int_size(val: i32) -> usize {
     }
 }
 
+#[cfg(feature = "write")]
 fn wz_string_size(s: &str) -> usize {
     if s.is_ascii() {
         let len = s.len();
@@ -580,6 +594,7 @@ mod tests {
 
     // ── compute_all_offset_sizes with string caching ──────────────
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_offset_sizes_account_for_string_caching() {
         use crate::wz::binary_writer::WzBinaryWriter;

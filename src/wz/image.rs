@@ -1753,6 +1753,7 @@ mod tests {
         assert_eq!(props[0].1.as_str(), Some("SomeUnknownType"));
     }
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_parse_image_path_skips_string_siblings_and_caches_tags() {
         // Build via write_image so string deduplication creates 0x01 offset refs
@@ -1813,6 +1814,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_parse_image_lazy_zero_copy_rawdata_video_lua() {
         let tree = vec![
@@ -1887,6 +1889,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "write")]
     #[test]
     fn test_parse_image_path_descends_into_canvas_rawdata_video() {
         let tree = vec![

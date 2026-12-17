@@ -71,9 +71,11 @@ pub fn decompress_dxt5(data: &[u8], width: u32, height: u32) -> WzResult<Vec<u8>
     decompress_dxt_block(data, width, height, "DXT5", expand_alpha_dxt5)
 }
 
+#[cfg(feature = "dxt")]
 type Texture2dDecodeFn = fn(&[u8], usize, usize, &mut [u32]) -> Result<(), &'static str>;
 
 /// Shared wrapper for texture2ddecoder-based formats (DXT1/BC1, BC7).
+#[cfg(feature = "dxt")]
 fn decode_via_texture2d(
     data: &[u8],
     width: u32,
@@ -97,12 +99,28 @@ fn decode_via_texture2d(
     Ok(rgba)
 }
 
+#[cfg(feature = "dxt")]
 pub fn decompress_dxt1(data: &[u8], width: u32, height: u32) -> WzResult<Vec<u8>> {
     decode_via_texture2d(data, width, height, texture2ddecoder::decode_bc1)
 }
 
+#[cfg(not(feature = "dxt"))]
+pub fn decompress_dxt1(_data: &[u8], _width: u32, _height: u32) -> WzResult<Vec<u8>> {
+    Err(WzError::UnsupportedPngFormat(
+        crate::wz::types::WzPngFormat::Dxt1.format_id(),
+    ))
+}
+
+#[cfg(feature = "dxt")]
 pub fn decompress_bc7(data: &[u8], width: u32, height: u32) -> WzResult<Vec<u8>> {
     decode_via_texture2d(data, width, height, texture2ddecoder::decode_bc7)
+}
+
+#[cfg(not(feature = "dxt"))]
+pub fn decompress_bc7(_data: &[u8], _width: u32, _height: u32) -> WzResult<Vec<u8>> {
+    Err(WzError::UnsupportedPngFormat(
+        crate::wz::types::WzPngFormat::Bc7.format_id(),
+    ))
 }
 
 fn expand_alpha_dxt3(data: &[u8]) -> [u8; 16] {
@@ -366,6 +384,7 @@ mod tests {
         assert_eq!(result[3], 0xFF); // A
     }
 
+    #[cfg(feature = "dxt")]
     #[test]
     fn test_decompress_dxt1_channel_order_is_rgba() {
         // 4x4 = one 8-byte BC1 block decoding to pure red.
@@ -380,5 +399,18 @@ mod tests {
         assert_eq!(result[1], 0x00); // G
         assert_eq!(result[2], 0x00); // B
         assert_eq!(result[3], 0xFF); // A
+    }
+
+    #[cfg(not(feature = "dxt"))]
+    #[test]
+    fn test_dxt1_and_bc7_require_dxt_feature() {
+        assert!(matches!(
+            decompress_dxt1(&[0; 8], 4, 4),
+            Err(WzError::UnsupportedPngFormat(4097))
+        ));
+        assert!(matches!(
+            decompress_bc7(&[0; 16], 4, 4),
+            Err(WzError::UnsupportedPngFormat(4098))
+        ));
     }
 }

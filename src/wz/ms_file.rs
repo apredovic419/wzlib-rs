@@ -705,7 +705,7 @@ fn decrypt_entry_v2(data: &[u8], salt: &str, entry: &MsEntry) -> WzResult<Vec<u8
 
 // ── Writing ─────────────────────────────────────────────────────────
 
-#[derive(serde::Deserialize)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct MsSaveEntry {
     pub name: String,
     pub image_data: Vec<u8>,
@@ -713,7 +713,7 @@ pub struct MsSaveEntry {
     /// Original entry data size from parsing. When set, alignment is computed
     /// from `max(image_data.len(), original_size)` so that re-serialized data
     /// that shrinks slightly doesn't cross a 1024-byte block boundary.
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub original_size: Option<usize>,
 }
 

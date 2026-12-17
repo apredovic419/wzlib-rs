@@ -14,22 +14,38 @@ exclude = ["ts-wrapper/", "demo/", ".github/"]
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
-wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
+default = ["serde", "xml", "ms", "write", "dxt"]
+serde = ["dep:serde"]
+xml = ["dep:quick-xml", "dep:png", "dep:base64", "write"]
+ms = []
+write = []
+dxt = ["dep:texture2ddecoder"]
+wasm = [
+    "dep:wasm-bindgen",
+    "dep:js-sys",
+    "dep:web-sys",
+    "dep:serde_json",
+    "dep:base64",
+    "serde",
+    "xml",
+    "ms",
+    "write",
+    "dxt",
+]
 
 [dependencies]
 wasm-bindgen = { version = "0.2", optional = true }
 js-sys = { version = "0.3", optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 flate2 = "1"
 aes = "0.8"
 cipher = "0.4"
 thiserror = "2"
-texture2ddecoder = "0.1"
-base64 = "0.22"
-quick-xml = "0.41"
-png = "0.17"
+texture2ddecoder = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
+quick-xml = { version = "0.41", optional = true }
+png = { version = "0.17", optional = true }
 
 [dependencies.web-sys]
 version = "0.3"
@@ -39,14 +55,17 @@ optional = true
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
 criterion = { version = "0.5", features = ["html_reports"] }
+serde_json = "1"
 
 [[bench]]
 name = "parse_image"
 harness = false
+required-features = ["write"]
 
 [[bench]]
 name = "canvas_decode"
 harness = false
+required-features = ["write"]
 
 [[bench]]
 name = "string_decrypt"

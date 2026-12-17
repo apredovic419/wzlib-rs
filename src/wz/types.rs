@@ -1,8 +1,10 @@
 //! Enums and type definitions for WZ structures.
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum WzMapleVersion {
     Gms,
     Ems,
@@ -43,7 +45,8 @@ impl TryFrom<u8> for WzDirectoryType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum WzPngFormat {
     Bgra4444,      //    1 — 16-bit, 4 bits per channel
     Bgra8888,      //    2 — 32-bit, full color + alpha

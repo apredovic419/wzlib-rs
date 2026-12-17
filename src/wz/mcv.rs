@@ -1,12 +1,14 @@
 //! MCV video container header parsing (introduced in KMST v1181).
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use super::error::{WzError, WzResult};
 
 const MCV_MIN_HEADER_SIZE: usize = 36;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct McvHeader {
     pub header_length: u16,
     /// Codec FourCC (XOR-decoded with 0xA5A5A5A5)
