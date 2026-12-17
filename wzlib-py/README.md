@@ -1,6 +1,6 @@
 # wzlib — Python bindings for wzlib-rs
 
-Python bindings for the MapleStory WZ, IMG, and v220+ MS file parser and editor, powered by [wzlib-rs](https://github.com/user/wzlib-rs) via PyO3.
+Python bindings for the MapleStory WZ, IMG, and v220+ MS file parser and editor, powered by [wzlib-rs](https://github.com/apredovic419/wzlib-rs) via PyO3.
 
 ## Installation
 
@@ -12,6 +12,10 @@ pip install -e .
 This installs:
 - The `wzlib` Python package (`WzFile`, `WzImage`, `WzNode`, `MsFile`, plus single-IMG and MS helpers)
 - The `wzltool` CLI for command-line WZ/IMG/MS file operations
+
+## Agent Skill (`wzltool`)
+
+Hand this repository to your AI coding agent and ask it to install the `wzltool` skill ([`skill/SKILL.md`](../skill/SKILL.md)) — prebuilt multi-platform wheels are available on [GitHub Releases](https://github.com/apredovic419/wzlib-rs/releases) (`py-wzlib-v*` tags), so the agent can install `wzltool` directly without building from source.
 
 ## Quick Start
 

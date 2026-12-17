@@ -138,14 +138,24 @@ const msEntries = [{ name: "Mob/test.img", entryKey: [...key16] }];
 const msSaved = parser.buildMsFile("output.ms", "salt", msEntries, [imageBlob], 2);
 ```
 
+## Agent Skill (`wzltool`)
+
+Hand this repository to your AI coding agent (Claude Code, Codex, Antigravity, etc.) and ask it to install the `wzltool` skill ([`skill/SKILL.md`](skill/SKILL.md)).
+
+- Prebuilt multi-platform wheels for `wzlib` / `wzltool` are available on [GitHub Releases](https://github.com/apredovic419/wzlib-rs/releases) (`py-wzlib-v*` tags) so your agent can install the CLI directly without building from source.
+- See [`wzlib-py/README.md`](wzlib-py/README.md) for the Python API and `wzltool` CLI reference.
+
 ## Architecture
 
 ```
-src/                  Rust WASM core
+src/                  Rust core (also compiled to WASM)
 ├── crypto/           AES, Snow2, ChaCha20, custom encryption, CRC32
 ├── wz/               WZ/MS/List file parsing + writing, MCV video, properties
-├── image/            Pixel format decoders (DXT, BC7, etc.) → RGBA8888
+├── image/            Pixel format decoders/encoders (DXT, BC7, etc.) → RGBA8888
 └── wasm_api.rs       wasm-bindgen exports (parse + save)
+
+wzlib-py/             PyO3 Python bindings (`wzlib`) & `wzltool` CLI
+skill/                AI agent skill definition (`SKILL.md` for `wzltool`)
 
 ts-wrapper/src/       TypeScript wrapper
 ├── wz-parser.ts      High-level WzParser class
