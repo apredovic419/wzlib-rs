@@ -124,17 +124,24 @@ fn nearest_upscale(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 /// canvas. Driving the inflater directly lets us tell "ran out of input after
 /// producing N bytes" (fine — return them) apart from a real data error or a
 /// stream that produced nothing (still an error).
-fn inflate_lenient(input: &[u8], zlib_header: bool) -> WzResult<Vec<u8>> {
+fn inflate_lenient(
+    input: &[u8],
+    zlib_header: bool,
+    expected_size: Option<usize>,
+) -> WzResult<Vec<u8>> {
     use flate2::{Decompress, FlushDecompress, Status};
 
     const MIN_CHUNK: usize = 4 * 1024;
-    // Guess ~4× the compressed size, then grow geometrically. The cap keeps a
-    // pathologically large blob from reserving hundreds of MB up front.
+    // Cap initial reserve so corrupt metadata cannot reserve hundreds of MB up front.
     const MAX_PREALLOC: usize = 16 * 1024 * 1024;
 
+    let initial_cap = match expected_size {
+        Some(sz) if sz > 0 => sz.min(MAX_PREALLOC),
+        _ => input.len().saturating_mul(4).clamp(MIN_CHUNK, MAX_PREALLOC),
+    };
+
     let mut inflater = Decompress::new(zlib_header);
-    let mut output: Vec<u8> =
-        Vec::with_capacity(input.len().saturating_mul(4).clamp(MIN_CHUNK, MAX_PREALLOC));
+    let mut output: Vec<u8> = Vec::with_capacity(initial_cap);
     let mut stream_end = false;
 
     loop {
@@ -173,8 +180,14 @@ fn inflate_lenient(input: &[u8], zlib_header: bool) -> WzResult<Vec<u8>> {
 }
 
 pub fn decompress_png_data(compressed: &[u8], wz_key: Option<&[u8]>) -> WzResult<Vec<u8>> {
-    use std::io::Cursor;
+    decompress_png_data_with_hint(compressed, wz_key, None)
+}
 
+pub fn decompress_png_data_with_hint(
+    compressed: &[u8],
+    wz_key: Option<&[u8]>,
+    expected_size: Option<usize>,
+) -> WzResult<Vec<u8>> {
     if compressed.len() < 2 {
         return Err(WzError::DecompressionFailed("Data too short".into()));
     }
@@ -185,29 +198,47 @@ pub fn decompress_png_data(compressed: &[u8], wz_key: Option<&[u8]>) -> WzResult
     );
 
     if is_zlib {
-        inflate_lenient(compressed, true)
+        inflate_lenient(compressed, true, expected_size)
     } else if let Some(key) = wz_key {
         // list.wz encrypted block format: [blocksize:i32][XOR'd bytes]... → zlib after decrypt
-        let mut cursor = Cursor::new(compressed);
-        let mut decrypted = Vec::new();
-        let end = compressed.len() as u64;
+        let mut decrypted = Vec::with_capacity(compressed.len());
+        let mut pos = 0usize;
 
-        while cursor.position() < end {
-            let mut size_buf = [0u8; 4];
-            std::io::Read::read_exact(&mut cursor, &mut size_buf)
-                .map_err(|e| WzError::DecompressionFailed(e.to_string()))?;
-            let block_size = i32::from_le_bytes(size_buf) as usize;
-
-            let mut block = vec![0u8; block_size];
-            std::io::Read::read_exact(&mut cursor, &mut block)
-                .map_err(|e| WzError::DecompressionFailed(e.to_string()))?;
-
-            for i in 0..block_size {
-                if i < key.len() {
-                    block[i] ^= key[i];
-                }
+        while pos < compressed.len() {
+            if compressed.len() - pos < 4 {
+                return Err(WzError::DecompressionFailed(
+                    "Truncated encrypted PNG block header".into(),
+                ));
             }
-            decrypted.extend_from_slice(&block);
+            let block_size = i32::from_le_bytes([
+                compressed[pos],
+                compressed[pos + 1],
+                compressed[pos + 2],
+                compressed[pos + 3],
+            ]);
+            pos += 4;
+            if block_size < 0 {
+                return Err(WzError::DecompressionFailed(format!(
+                    "Negative encrypted PNG block size: {}",
+                    block_size
+                )));
+            }
+            let block_size = block_size as usize;
+            if block_size > compressed.len() - pos {
+                return Err(WzError::DecompressionFailed(format!(
+                    "Encrypted PNG block size {} exceeds remaining {} bytes",
+                    block_size,
+                    compressed.len() - pos
+                )));
+            }
+
+            let src = &compressed[pos..pos + block_size];
+            pos += block_size;
+            let klen = key.len().min(block_size);
+            decrypted.extend(src[..klen].iter().zip(&key[..klen]).map(|(&b, &k)| b ^ k));
+            if block_size > klen {
+                decrypted.extend_from_slice(&src[klen..]);
+            }
         }
 
         if decrypted.len() < 2 {
@@ -215,9 +246,9 @@ pub fn decompress_png_data(compressed: &[u8], wz_key: Option<&[u8]>) -> WzResult
                 "Decrypted list.wz data too short".into(),
             ));
         }
-        inflate_lenient(&decrypted[2..], false) // skip 2-byte zlib header
+        inflate_lenient(&decrypted[2..], false, expected_size) // skip 2-byte zlib header
     } else {
-        inflate_lenient(compressed, false)
+        inflate_lenient(compressed, false, expected_size)
     }
 }
 
@@ -456,5 +487,27 @@ mod tests {
         let key = vec![0u8; zlib_data.len()]; // zero key
         let result = decompress_png_data(&compressed, Some(&key)).unwrap();
         assert_eq!(result, original);
+    }
+
+    #[test]
+    fn test_decompress_png_data_rejects_negative_and_oversized_block_sizes() {
+        let key = vec![0x42u8; 64];
+
+        // Negative block size (-1i32) must error cleanly instead of OOM panicking.
+        let neg = (-1i32).to_le_bytes();
+        let err = decompress_png_data(&neg, Some(&key)).unwrap_err();
+        assert!(matches!(err, WzError::DecompressionFailed(_)));
+
+        // Block size larger than remaining buffer must error cleanly.
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(&1000i32.to_le_bytes());
+        oversized.extend_from_slice(&[1, 2, 3, 4]);
+        let err = decompress_png_data(&oversized, Some(&key)).unwrap_err();
+        assert!(matches!(err, WzError::DecompressionFailed(_)));
+
+        // Truncated header (< 4 trailing bytes).
+        let truncated = [0x01, 0x00, 0x00];
+        let err = decompress_png_data(&truncated, Some(&key)).unwrap_err();
+        assert!(matches!(err, WzError::DecompressionFailed(_)));
     }
 }

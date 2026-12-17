@@ -19,27 +19,67 @@ use crate::crypto::{WZ_BMSCLASSIC_IV, WZ_GMSIV, WZ_MSEAIV};
 
 const KNOWN_IVS: [[u8; 4]; 3] = [WZ_BMSCLASSIC_IV, WZ_GMSIV, WZ_MSEAIV];
 
-// Image may use a different encryption key than the directory —
-// try all known IVs (common with JMS/KMS/CMS files).
-fn try_iv_fallback<R: Read + Seek>(
+// Validates the root `"Property"` header (`0x73` inline or `0x1B` offset) and
+// leaves the reader at the property list count. Some JMS/KMS/CMS files encrypt
+// images with a different IV than their directory, so on mismatch we retry the
+// other known IVs.
+fn locate_root_header<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
-    read_prop_string: impl Fn(&mut WzBinaryReader<R>) -> Result<String, WzError>,
-) -> WzResult<Vec<(String, WzProperty)>> {
-    let initial_iv = reader.wz_key.iv();
-    let has_custom_user_key = reader.wz_key.has_custom_user_key();
-    for &iv in &KNOWN_IVS {
-        if !has_custom_user_key && iv == initial_iv {
-            continue;
-        }
-        reader.wz_key = WzKey::new(iv);
-        if let Ok(s) = read_prop_string(reader) {
-            if s == "Property" {
-                return parse_property_list(reader, offset);
+    header_byte: u8,
+) -> WzResult<()> {
+    match header_byte {
+        0x73 => {
+            let pos_after_header = reader.position()?;
+            if let Ok(prop_str) = reader.read_wz_string() {
+                if reader.read_u16().ok() == Some(0) && prop_str == "Property" {
+                    return Ok(());
+                }
             }
+            let initial_iv = reader.wz_key.iv();
+            let has_custom_user_key = reader.wz_key.has_custom_user_key();
+            for &iv in &KNOWN_IVS {
+                if !has_custom_user_key && iv == initial_iv {
+                    continue;
+                }
+                reader.wz_key = WzKey::new(iv);
+                reader.seek(pos_after_header)?;
+                if let Ok(s) = reader.read_wz_string() {
+                    if s == "Property" && reader.read_u16().ok() == Some(0) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(WzError::InvalidImageHeader(0x73))
         }
+        0x1B => {
+            let str_offset = reader.read_i32()?;
+            let string_pos = offset.wrapping_add(str_offset as i64 as u64);
+            let initial_prop = reader.read_string_at_offset(string_pos).ok();
+            let val = reader.read_u16()?;
+            if val != 0 {
+                return Err(WzError::InvalidImageHeader(0x1B));
+            }
+            if initial_prop.as_deref() == Some("Property") {
+                return Ok(());
+            }
+            let initial_iv = reader.wz_key.iv();
+            let has_custom_user_key = reader.wz_key.has_custom_user_key();
+            for &iv in &KNOWN_IVS {
+                if !has_custom_user_key && iv == initial_iv {
+                    continue;
+                }
+                reader.wz_key = WzKey::new(iv);
+                if let Ok(s) = reader.read_string_at_offset(string_pos) {
+                    if s == "Property" {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(WzError::InvalidImageHeader(0x1B))
+        }
+        other => Err(WzError::InvalidImageHeader(other)),
     }
-    Err(WzError::InvalidImageHeader(0))
 }
 
 pub fn parse_image<R: Read + Seek>(
@@ -49,38 +89,9 @@ pub fn parse_image<R: Read + Seek>(
     let header_byte = reader.read_u8()?;
 
     match header_byte {
-        0x73 => {
-            let pos_after_header = reader.position()?;
-            let prop_str = reader.read_wz_string()?;
-            let val = reader.read_u16()?;
-            if prop_str == "Property" && val == 0 {
-                return parse_property_list(reader, offset);
-            }
-
-            try_iv_fallback(reader, offset, |r| {
-                r.seek(pos_after_header)?;
-                let s = r.read_wz_string()?;
-                let v = r.read_u16()?;
-                if v == 0 {
-                    Ok(s)
-                } else {
-                    Err(WzError::InvalidImageHeader(0x73))
-                }
-            })
-        }
-        0x1B => {
-            let str_offset = reader.read_i32()?;
-            let string_pos = offset.wrapping_add(str_offset as i64 as u64);
-            let prop_str = reader.read_string_at_offset(string_pos)?;
-            let val = reader.read_u16()?;
-            if prop_str == "Property" && val == 0 {
-                return parse_property_list(reader, offset);
-            }
-
-            if val != 0 {
-                return Err(WzError::InvalidImageHeader(header_byte));
-            }
-            try_iv_fallback(reader, offset, |r| r.read_string_at_offset(string_pos))
+        0x73 | 0x1B => {
+            locate_root_header(reader, offset, header_byte)?;
+            parse_property_list(reader, offset)
         }
         0x01 => {
             let data = read_lua_data(reader)?;
@@ -122,7 +133,8 @@ pub fn parse_image_lazy<R: Read + Seek>(
 /// contract as [`parse_image_lazy`].
 ///
 /// Returns `Ok(None)` when `path` is absent (a sibling name never matched, or a
-/// non-final component was a scalar/non-`Property` and so can't be descended).
+/// non-final component was a leaf or childless container — only `Property`,
+/// `Canvas`, `RawData` (`raw_type == 1`), and `Video` carry named children).
 /// `path` must be non-empty. Useful for extracting one property from a large
 /// IMG that contains many entries (e.g. one item's `info` out of a packed
 /// bucket file); for reading a whole tree use [`parse_image`] /
@@ -267,54 +279,18 @@ pub fn parse_image_path<R: Read + Seek>(
 /// count — the cursor [`parse_property_list`] starts from — returning the
 /// image `offset` that string blocks resolve against. Handles both header
 /// forms (`0x73` inline string, `0x1B` offset string) and retries the known
-/// IVs when the image was encrypted differently from its directory (mirrors
-/// `parse_image`'s `try_iv_fallback`). `0x01` Lua images have no property
-/// list and are rejected.
+/// IVs via `locate_root_header` when the image was encrypted differently from
+/// its directory. `0x01` Lua images have no property list and are rejected.
 fn locate_root_property_list<R: Read + Seek>(reader: &mut WzBinaryReader<R>) -> WzResult<u64> {
     let offset = reader.position()?;
     let header_byte = reader.read_u8()?;
-    match header_byte {
-        0x73 => {
-            let pos_after_header = reader.position()?;
-            let prop_str = reader.read_wz_string()?;
-            let val = reader.read_u16()?;
-            if prop_str == "Property" && val == 0 {
-                return Ok(offset);
-            }
-            let initial_iv = reader.wz_key.iv();
-            let has_custom_user_key = reader.wz_key.has_custom_user_key();
-            for &iv in &KNOWN_IVS {
-                if !has_custom_user_key && iv == initial_iv {
-                    continue;
-                }
-                reader.wz_key = WzKey::new(iv);
-                reader.seek(pos_after_header)?;
-                if let Ok(s) = reader.read_wz_string() {
-                    if s == "Property" && reader.read_u16()? == 0 {
-                        return Ok(offset);
-                    }
-                }
-            }
-            Err(WzError::InvalidImageHeader(0x73))
-        }
-        0x1B => {
-            let str_offset = reader.read_i32()?;
-            let string_pos = offset.wrapping_add(str_offset as i64 as u64);
-            let prop_str = reader.read_string_at_offset(string_pos)?;
-            let val = reader.read_u16()?;
-            if prop_str == "Property" && val == 0 {
-                return Ok(offset);
-            }
-            Err(WzError::InvalidImageHeader(0x1B))
-        }
-        // 0x01 (Lua) has no addressable property path.
-        other => Err(WzError::InvalidImageHeader(other)),
-    }
+    locate_root_header(reader, offset, header_byte)?;
+    Ok(offset)
 }
 
 /// The names of the root property list's children, **without** parsing any
-/// of their values: each value is stepped over by [`skip_property_value`], so
-/// an extended subtree costs one block-size seek.
+/// of their values: each value is stepped over without decoding, so an
+/// extended subtree costs one block-size seek.
 ///
 /// For an IMG with many top-level entries this is a header read plus one seek
 /// per entry — a cheap way to learn which keys a file contains before deciding
@@ -340,9 +316,10 @@ pub fn parse_image_root_keys<R: Read + Seek>(
 
 /// Walk one property list looking for `path[0]`. On a match: if it is the
 /// final component, parse and return its value; otherwise descend into it
-/// (must be a `Property` container) and recurse on `path[1..]`. Non-matching
-/// children are skipped by [`skip_property_value`]. Stops as soon as the
-/// matched child is handled — later siblings are never read.
+/// (`Property`, `Canvas`, `RawData` with `raw_type == 1`, or `Video`) and
+/// recurse on `path[1..]`. Non-matching children are skipped by
+/// `skip_property_value`. Stops as soon as the matched child is handled — later
+/// siblings are never read.
 fn parse_property_list_path<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
@@ -371,8 +348,8 @@ fn parse_property_list_path<R: Read + Seek>(
 }
 
 /// Descend into the just-matched child (whose value bytes start at the reader)
-/// when more path remains. The child must be a `0x09` extended `Property`
-/// container; anything else means the path can't continue → `Ok(None)`.
+/// when more path remains. Supports `Property`, `Canvas`, `RawData` (`raw_type == 1`),
+/// and `Video` containers; leaf or childless nodes return `Ok(None)`.
 fn descend_into_property<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
@@ -387,11 +364,34 @@ fn descend_into_property<R: Read + Seek>(
         ParsedTag::Known(t) => t,
         ParsedTag::Unknown(_) => return Ok(None),
     };
-    if tag != ExtendedTag::Property {
-        return Ok(None);
+    match tag {
+        ExtendedTag::Property => {
+            let _padding = reader.read_u16()?;
+            parse_property_list_path(reader, offset, rest, ctx)
+        }
+        ExtendedTag::Canvas | ExtendedTag::Video => {
+            let _skip = reader.read_u8()?;
+            let has_children = reader.read_u8()?;
+            if has_children != 1 {
+                return Ok(None);
+            }
+            let _padding = reader.read_u16()?;
+            parse_property_list_path(reader, offset, rest, ctx)
+        }
+        ExtendedTag::RawData => {
+            let raw_type = reader.read_u8()?;
+            if raw_type != 1 {
+                return Ok(None);
+            }
+            let has_props = reader.read_u8()?;
+            if has_props != 1 {
+                return Ok(None);
+            }
+            let _padding = reader.read_u16()?;
+            parse_property_list_path(reader, offset, rest, ctx)
+        }
+        _ => Ok(None),
     }
-    let _padding = reader.read_u16()?;
-    parse_property_list_path(reader, offset, rest, ctx)
 }
 
 /// Advance the reader past one property value without building it. Mirrors the
@@ -1885,5 +1885,101 @@ mod tests {
             }
             other => panic!("Expected Lua, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_parse_image_path_descends_into_canvas_rawdata_video() {
+        let tree = vec![
+            (
+                "stand".into(),
+                WzProperty::SubProperty {
+                    properties: vec![(
+                        "0".into(),
+                        WzProperty::Canvas(Box::new(CanvasProperty {
+                            width: 10,
+                            height: 10,
+                            format: WzPngFormat::Bgra8888,
+                            scale: 0,
+                            properties: vec![
+                                ("origin".into(), WzProperty::Vector { x: 12, y: 34 }),
+                                ("delay".into(), WzProperty::Int(120)),
+                            ],
+                            png_data: vec![0xAA, 0xBB, 0xCC].into(),
+                        })),
+                    )],
+                },
+            ),
+            (
+                "raw".into(),
+                WzProperty::RawData(Box::new(RawDataProperty {
+                    raw_type: 1,
+                    properties: vec![("meta".into(), WzProperty::String("ok".into()))],
+                    data: vec![1, 2, 3].into(),
+                })),
+            ),
+            (
+                "vid".into(),
+                WzProperty::Video(Box::new(VideoProperty {
+                    video_type: 1,
+                    properties: vec![("fps".into(), WzProperty::Int(60))],
+                    data_offset: 0,
+                    data_length: 0,
+                    mcv_header: None,
+                    video_data: Some(vec![9, 8, 7].into()),
+                })),
+            ),
+        ];
+        let mut writer = crate::wz::binary_writer::WzBinaryWriter::new(
+            std::io::Cursor::new(Vec::new()),
+            [0; 4],
+            dummy_header(0),
+        );
+        crate::wz::image_writer::write_image(&mut writer, &tree).unwrap();
+        let bytes = writer.into_inner().into_inner();
+
+        let origin = parse_image_path(&mut make_reader(bytes.clone()), &["stand", "0", "origin"])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(origin, WzProperty::Vector { x: 12, y: 34 }));
+
+        let meta = parse_image_path(&mut make_reader(bytes.clone()), &["raw", "meta"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.as_str(), Some("ok"));
+
+        let fps = parse_image_path(&mut make_reader(bytes.clone()), &["vid", "fps"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(fps.as_int(), Some(60));
+
+        assert!(
+            parse_image_path(&mut make_reader(bytes), &["stand", "0", "missing"])
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_parse_image_path_0x1b_header_iv_fallback() {
+        // Build a 0x1B header image whose "Property" string is GMS-encrypted and stored after the list.
+        let mut data = Vec::new();
+        data.push(0x1B);
+        let str_offset_pos = data.len();
+        data.extend_from_slice(&0i32.to_le_bytes()); // patched below
+        data.extend_from_slice(&0u16.to_le_bytes()); // val = 0
+        data.push(1); // property count = 1
+        data.push(0x00); // inline name
+        data.extend_from_slice(&encode_ascii_with_iv("hp", WZ_GMSIV));
+        data.push(0x03); // Int
+        data.push(55); // value = 55
+        let prop_str_offset = data.len() as i32;
+        data.extend_from_slice(&encode_ascii_with_iv("Property", WZ_GMSIV));
+        data[str_offset_pos..str_offset_pos + 4].copy_from_slice(&prop_str_offset.to_le_bytes());
+
+        // Start with wrong (BMS) IV — locate_root_property_list must fall back to GMS.
+        let mut reader = make_reader(data);
+        let found = parse_image_path(&mut reader, &["hp"]).unwrap().unwrap();
+        assert_eq!(found.as_int(), Some(55));
+        assert_eq!(reader.wz_key.iv(), WZ_GMSIV);
     }
 }
