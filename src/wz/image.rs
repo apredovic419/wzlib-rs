@@ -131,6 +131,114 @@ pub fn parse_image_path_lazy<R: Read + Seek>(
     result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtendedTag {
+    Property,
+    Canvas,
+    Vector,
+    Convex,
+    Sound,
+    Uol,
+    RawData,
+    Video,
+}
+
+impl ExtendedTag {
+    fn from_str(s: &str) -> Option<Self> {
+        use super::{
+            WZ_TYPE_CANVAS, WZ_TYPE_CONVEX, WZ_TYPE_PROPERTY, WZ_TYPE_RAW_DATA, WZ_TYPE_SOUND,
+            WZ_TYPE_UOL, WZ_TYPE_VECTOR, WZ_TYPE_VIDEO,
+        };
+        match s {
+            WZ_TYPE_PROPERTY => Some(ExtendedTag::Property),
+            WZ_TYPE_CANVAS => Some(ExtendedTag::Canvas),
+            WZ_TYPE_VECTOR => Some(ExtendedTag::Vector),
+            WZ_TYPE_CONVEX => Some(ExtendedTag::Convex),
+            WZ_TYPE_SOUND => Some(ExtendedTag::Sound),
+            WZ_TYPE_UOL => Some(ExtendedTag::Uol),
+            WZ_TYPE_RAW_DATA => Some(ExtendedTag::RawData),
+            WZ_TYPE_VIDEO => Some(ExtendedTag::Video),
+            _ => None,
+        }
+    }
+}
+
+// Per-image scratch buffer and 8-slot offset cache for `0x09` extended type tags.
+struct ParseCtx {
+    scratch: String,
+    tag_cache: [(u64, ExtendedTag); 8],
+    tag_cache_len: usize,
+}
+
+impl ParseCtx {
+    fn new() -> Self {
+        ParseCtx {
+            scratch: String::with_capacity(32),
+            tag_cache: [(0, ExtendedTag::Property); 8],
+            tag_cache_len: 0,
+        }
+    }
+
+    #[inline]
+    fn lookup_tag(&self, pos: u64) -> Option<ExtendedTag> {
+        for &(cached_pos, tag) in &self.tag_cache[..self.tag_cache_len] {
+            if cached_pos == pos {
+                return Some(tag);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert_tag(&mut self, pos: u64, tag: ExtendedTag) {
+        if self.tag_cache_len < self.tag_cache.len() {
+            self.tag_cache[self.tag_cache_len] = (pos, tag);
+            self.tag_cache_len += 1;
+        }
+    }
+}
+
+enum ParsedTag {
+    Known(ExtendedTag),
+    Unknown(String),
+}
+
+fn read_extended_tag<R: Read + Seek>(
+    reader: &mut WzBinaryReader<R>,
+    offset: u64,
+    ctx: &mut ParseCtx,
+) -> WzResult<ParsedTag> {
+    let type_byte = reader.read_u8()?;
+    match type_byte {
+        0x01 | 0x1B => {
+            let str_offset = reader.read_i32()?;
+            let pos = offset.wrapping_add(str_offset as i64 as u64);
+            if let Some(tag) = ctx.lookup_tag(pos) {
+                return Ok(ParsedTag::Known(tag));
+            }
+            reader.read_string_at_offset_into(pos, &mut ctx.scratch)?;
+            if let Some(tag) = ExtendedTag::from_str(&ctx.scratch) {
+                ctx.insert_tag(pos, tag);
+                Ok(ParsedTag::Known(tag))
+            } else {
+                Ok(ParsedTag::Unknown(ctx.scratch.clone()))
+            }
+        }
+        0x00 | 0x73 => {
+            reader.read_wz_string_into(&mut ctx.scratch)?;
+            if let Some(tag) = ExtendedTag::from_str(&ctx.scratch) {
+                Ok(ParsedTag::Known(tag))
+            } else {
+                Ok(ParsedTag::Unknown(ctx.scratch.clone()))
+            }
+        }
+        _ => Err(WzError::Custom(format!(
+            "Invalid extended prop type byte: 0x{:02X}",
+            type_byte
+        ))),
+    }
+}
+
 /// [`parse_image_path_lazy`] without the zero-copy canvas contract: Canvas
 /// `png_data` on the matched node is **copied** out of the reader, so the
 /// reader does not have to be an in-memory buffer — a seekable file works, and
@@ -144,7 +252,8 @@ pub fn parse_image_path<R: Read + Seek>(
         return Err(WzError::Custom("parse_image_path: empty path".into()));
     }
     let offset = locate_root_property_list(reader)?;
-    parse_property_list_path(reader, offset, path)
+    let mut ctx = ParseCtx::new();
+    parse_property_list_path(reader, offset, path, &mut ctx)
 }
 
 /// Read the IMG header and leave the reader at the root property list's
@@ -217,7 +326,7 @@ pub fn parse_image_root_keys<R: Read + Seek>(
     let mut keys = Vec::with_capacity(count as usize);
     for _ in 0..count {
         keys.push(reader.read_string_block(offset)?);
-        skip_property_value(reader, offset)?;
+        skip_property_value(reader)?;
     }
     Ok(keys)
 }
@@ -231,6 +340,7 @@ fn parse_property_list_path<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
     path: &[&str],
+    ctx: &mut ParseCtx,
 ) -> WzResult<Option<WzProperty>> {
     let count = reader.read_compressed_int()?;
     if !(0..=super::MAX_PROPERTY_COUNT).contains(&count) {
@@ -241,14 +351,14 @@ fn parse_property_list_path<R: Read + Seek>(
     }
     let want = path[0];
     for _ in 0..count {
-        let name = reader.read_string_block(offset)?;
-        if name == want {
+        reader.read_string_block_into(offset, &mut ctx.scratch)?;
+        if ctx.scratch == want {
             if path.len() == 1 {
-                return parse_property_value(reader, offset);
+                return parse_property_value(reader, offset, ctx);
             }
-            return descend_into_property(reader, offset, &path[1..]);
+            return descend_into_property(reader, offset, &path[1..], ctx);
         }
-        skip_property_value(reader, offset)?;
+        skip_property_value(reader)?;
     }
     Ok(None)
 }
@@ -260,35 +370,28 @@ fn descend_into_property<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
     rest: &[&str],
+    ctx: &mut ParseCtx,
 ) -> WzResult<Option<WzProperty>> {
     if reader.read_u8()? != 0x09 {
         return Ok(None); // a scalar/string — cannot descend by name
     }
     let _block_size = reader.read_u32()?; // we read within the block, not past it
-    let type_byte = reader.read_u8()?;
-    let type_str = match type_byte {
-        0x01 | 0x1B => {
-            let str_offset = reader.read_i32()?;
-            reader.read_string_at_offset(offset.wrapping_add(str_offset as i64 as u64))?
-        }
-        0x00 | 0x73 => reader.read_wz_string()?,
-        _ => return Ok(None),
+    let tag = match read_extended_tag(reader, offset, ctx)? {
+        ParsedTag::Known(t) => t,
+        ParsedTag::Unknown(_) => return Ok(None),
     };
-    if type_str.as_str() != super::WZ_TYPE_PROPERTY {
-        return Ok(None); // e.g. Canvas/Convex — no named children to descend
+    if tag != ExtendedTag::Property {
+        return Ok(None);
     }
     let _padding = reader.read_u16()?;
-    parse_property_list_path(reader, offset, rest)
+    parse_property_list_path(reader, offset, rest, ctx)
 }
 
 /// Advance the reader past one property value without building it. Mirrors the
 /// cursor movement of [`parse_property_value`]; the win is the `0x09` arm,
 /// which seeks past the whole extended block (a sibling subtree — another
 /// item, an animation frame) using its block-size prefix instead of recursing.
-fn skip_property_value<R: Read + Seek>(
-    reader: &mut WzBinaryReader<R>,
-    offset: u64,
-) -> WzResult<()> {
+fn skip_property_value<R: Read + Seek>(reader: &mut WzBinaryReader<R>) -> WzResult<()> {
     let prop_type = reader.read_u8()?;
     match prop_type {
         0x00 => {}
@@ -310,7 +413,7 @@ fn skip_property_value<R: Read + Seek>(
             reader.read_f64()?;
         }
         0x08 => {
-            reader.read_string_block(offset)?;
+            reader.skip_string_block()?;
         }
         0x09 => {
             let block_size = reader.read_u32()?;
@@ -326,6 +429,15 @@ pub fn parse_property_list<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
 ) -> WzResult<Vec<(String, WzProperty)>> {
+    let mut ctx = ParseCtx::new();
+    parse_property_list_ctx(reader, offset, &mut ctx)
+}
+
+fn parse_property_list_ctx<R: Read + Seek>(
+    reader: &mut WzBinaryReader<R>,
+    offset: u64,
+    ctx: &mut ParseCtx,
+) -> WzResult<Vec<(String, WzProperty)>> {
     let count = reader.read_compressed_int()?;
     if !(0..=super::MAX_PROPERTY_COUNT).contains(&count) {
         return Err(WzError::Custom(format!(
@@ -337,7 +449,7 @@ pub fn parse_property_list<R: Read + Seek>(
 
     for _ in 0..count {
         let name = reader.read_string_block(offset)?;
-        if let Some(prop) = parse_property_value(reader, offset)? {
+        if let Some(prop) = parse_property_value(reader, offset, ctx)? {
             properties.push((name, prop));
         }
         // C# silently drops the property for unknown float indicator bytes,
@@ -351,6 +463,7 @@ pub fn parse_property_list<R: Read + Seek>(
 fn parse_property_value<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
+    ctx: &mut ParseCtx,
 ) -> WzResult<Option<WzProperty>> {
     let prop_type = reader.read_u8()?;
 
@@ -396,7 +509,7 @@ fn parse_property_value<R: Read + Seek>(
         0x09 => {
             let block_size = reader.read_u32()?;
             let end_of_block = reader.position()? + block_size as u64;
-            let result = parse_extended_property(reader, offset, Some(end_of_block))?;
+            let result = parse_extended_property(reader, offset, Some(end_of_block), ctx)?;
             if reader.position()? != end_of_block {
                 reader.seek(end_of_block)?;
             }
@@ -411,42 +524,29 @@ fn parse_extended_property<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
     end_of_block: Option<u64>,
+    ctx: &mut ParseCtx,
 ) -> WzResult<WzProperty> {
-    let type_byte = reader.read_u8()?;
-    let type_str = match type_byte {
-        0x01 | 0x1B => {
-            let str_offset = reader.read_i32()?;
-            reader.read_string_at_offset(offset.wrapping_add(str_offset as i64 as u64))?
-        }
-        0x00 | 0x73 => reader.read_wz_string()?,
-        _ => {
-            return Err(WzError::Custom(format!(
-                "Invalid extended prop type byte: 0x{:02X}",
-                type_byte
-            )));
-        }
+    let tag = match read_extended_tag(reader, offset, ctx)? {
+        ParsedTag::Known(tag) => tag,
+        ParsedTag::Unknown(other) => return Ok(WzProperty::String(other)),
     };
 
-    use super::{
-        WZ_TYPE_CANVAS, WZ_TYPE_CONVEX, WZ_TYPE_PROPERTY, WZ_TYPE_RAW_DATA, WZ_TYPE_SOUND,
-        WZ_TYPE_UOL, WZ_TYPE_VECTOR, WZ_TYPE_VIDEO,
-    };
-    match type_str.as_str() {
-        WZ_TYPE_PROPERTY => {
+    match tag {
+        ExtendedTag::Property => {
             let _padding = reader.read_u16()?;
-            let properties = parse_property_list(reader, offset)?;
+            let properties = parse_property_list_ctx(reader, offset, ctx)?;
             Ok(WzProperty::SubProperty { properties })
         }
 
-        WZ_TYPE_CANVAS => parse_canvas_property(reader, offset),
+        ExtendedTag::Canvas => parse_canvas_property(reader, offset, ctx),
 
-        WZ_TYPE_VECTOR => {
+        ExtendedTag::Vector => {
             let x = reader.read_compressed_int()?;
             let y = reader.read_compressed_int()?;
             Ok(WzProperty::Vector { x, y })
         }
 
-        WZ_TYPE_CONVEX => {
+        ExtendedTag::Convex => {
             let count = reader.read_compressed_int()?;
             if !(0..=super::MAX_CONVEX_POINTS).contains(&count) {
                 return Err(WzError::Custom(format!(
@@ -458,15 +558,15 @@ fn parse_extended_property<R: Read + Seek>(
             for i in 0..count {
                 points.push((
                     i.to_string(),
-                    parse_extended_property(reader, offset, None)?,
+                    parse_extended_property(reader, offset, None, ctx)?,
                 ));
             }
             Ok(WzProperty::Convex { points })
         }
 
-        WZ_TYPE_SOUND => parse_sound_property(reader, end_of_block),
+        ExtendedTag::Sound => parse_sound_property(reader, end_of_block),
 
-        WZ_TYPE_UOL => {
+        ExtendedTag::Uol => {
             let _skip = reader.read_u8()?;
             let uol_type = reader.read_u8()?;
             let path = match uol_type {
@@ -485,13 +585,13 @@ fn parse_extended_property<R: Read + Seek>(
             Ok(WzProperty::Uol(path))
         }
 
-        WZ_TYPE_RAW_DATA => {
+        ExtendedTag::RawData => {
             let raw_type = reader.read_u8()?;
             let properties = if raw_type == 1 {
                 let has_props = reader.read_u8()?;
                 if has_props == 1 {
                     let _padding = reader.read_u16()?;
-                    parse_property_list(reader, offset)?
+                    parse_property_list_ctx(reader, offset, ctx)?
                 } else {
                     Vec::new()
                 }
@@ -507,10 +607,10 @@ fn parse_extended_property<R: Read + Seek>(
             })
         }
 
-        WZ_TYPE_VIDEO => {
+        ExtendedTag::Video => {
             let _skip = reader.read_u8()?;
             let has_props = reader.read_u8()?;
-            let properties = read_optional_properties(reader, offset, has_props)?;
+            let properties = read_optional_properties(reader, offset, has_props, ctx)?;
             let video_type = reader.read_u8()?;
             let data_len = reader.read_compressed_int()?;
             let data_offset = reader.position()?;
@@ -531,8 +631,6 @@ fn parse_extended_property<R: Read + Seek>(
                 video_data: Some(video_data),
             })
         }
-
-        other => Ok(WzProperty::String(other.to_string())),
     }
 }
 
@@ -540,10 +638,11 @@ fn read_optional_properties<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
     flag: u8,
+    ctx: &mut ParseCtx,
 ) -> WzResult<Vec<(String, WzProperty)>> {
     if flag == 1 {
         let _padding = reader.read_u16()?;
-        parse_property_list(reader, offset)
+        parse_property_list_ctx(reader, offset, ctx)
     } else {
         Ok(Vec::new())
     }
@@ -552,10 +651,11 @@ fn read_optional_properties<R: Read + Seek>(
 fn parse_canvas_property<R: Read + Seek>(
     reader: &mut WzBinaryReader<R>,
     offset: u64,
+    ctx: &mut ParseCtx,
 ) -> WzResult<WzProperty> {
     let _skip = reader.read_u8()?;
     let has_children = reader.read_u8()?;
-    let properties = read_optional_properties(reader, offset, has_children)?;
+    let properties = read_optional_properties(reader, offset, has_children, ctx)?;
 
     let width = reader.read_compressed_int()?;
     let height = reader.read_compressed_int()?;
@@ -1657,5 +1757,65 @@ mod tests {
         let mut reader = make_reader(data);
         let props = parse_image(&mut reader).unwrap();
         assert_eq!(props[0].1.as_str(), Some("SomeUnknownType"));
+    }
+
+    #[test]
+    fn test_parse_image_path_skips_string_siblings_and_caches_tags() {
+        // Build via write_image so string deduplication creates 0x01 offset refs
+        // for repeated "Property" / "Shape2D#Vector2D" tags and string values.
+        let tree = vec![
+            ("str_a".into(), WzProperty::String("HelloWorld".into())),
+            ("str_b".into(), WzProperty::String("HelloWorld".into())),
+            (
+                "v1".into(),
+                WzProperty::SubProperty {
+                    properties: vec![
+                        ("origin".into(), WzProperty::Vector { x: 1, y: 2 }),
+                        ("lt".into(), WzProperty::Vector { x: 3, y: 4 }),
+                    ],
+                },
+            ),
+            (
+                "target".into(),
+                WzProperty::SubProperty {
+                    properties: vec![("val".into(), WzProperty::Int(42))],
+                },
+            ),
+        ];
+        let mut writer = crate::wz::binary_writer::WzBinaryWriter::new(
+            std::io::Cursor::new(Vec::new()),
+            WZ_GMSIV,
+            dummy_header(0),
+        );
+        crate::wz::image_writer::write_image(&mut writer, &tree).unwrap();
+        let bytes = writer.into_inner().into_inner();
+
+        let header = dummy_header(bytes.len() as u64);
+        let mut reader = WzBinaryReader::new(
+            std::io::Cursor::new(bytes.clone()),
+            WZ_GMSIV,
+            header.clone(),
+            0,
+        );
+        let full = parse_image(&mut reader).unwrap();
+        assert_eq!(full.len(), 4);
+
+        let mut reader = WzBinaryReader::new(std::io::Cursor::new(bytes), WZ_GMSIV, header, 0);
+        let found = parse_image_path(&mut reader, &["target", "val"]).unwrap();
+        assert_eq!(found.and_then(|p| p.as_int()), Some(42));
+    }
+
+    #[test]
+    fn test_parse_image_path_propagates_truncation_errors() {
+        let data = nested_path_image();
+        for len in 0..data.len() {
+            let mut reader = make_reader(data[..len].to_vec());
+            let res = parse_image_path(&mut reader, &["target", "info", "icon"]);
+            assert!(
+                !matches!(res, Ok(None)),
+                "truncated IMG at len={len}/{} must not silently return Ok(None)",
+                data.len()
+            );
+        }
     }
 }
