@@ -9,12 +9,14 @@ MapleStory WZ file parser and writer in Rust, compiled to WebAssembly via wasm-p
 ## Build Commands
 
 ```bash
-# Rust tests
+# Rust tests (default features and slim read-only core)
 cargo test
+cargo test --no-default-features
 
 # Build WASM (outputs to ts-wrapper/wasm-pkg/)
 # --features wasm is required to include wasm_api.rs exports
 wasm-pack build --target web --out-dir ts-wrapper/wasm-pkg --features wasm
+cargo check --target wasm32-unknown-unknown --no-default-features --features wasm
 
 # TypeScript wrapper
 cd ts-wrapper && npm install && npx tsc
@@ -25,6 +27,18 @@ npm run build
 # Run demo server at http://localhost:8080
 node demo/serve.mjs
 ```
+
+### Cargo Features
+
+`default = ["serde", "xml", "ms", "write", "dxt"]`. Optional features:
+- `serde` — `Serialize`/`Deserialize` derives on properties and metadata
+- `xml` — `export_wz_xml` / `import_wz_xml` (implies `write`)
+- `ms` — v220+ `.ms` archive read/write
+- `write` — WZ/IMG/PNG serialization (`WzFile::save`, `write_image`, `encode_pixels`, `compress_png_data`)
+- `dxt` — DXT1 (BC1) and BC7 decoding via `texture2ddecoder` (DXT3/DXT5 are pure-Rust built-ins)
+- `wasm` — `wasm_api.rs` bindings (enables all five features above)
+
+`--no-default-features` keeps only `aes`, `cipher`, `flate2`, and `thiserror`.
 
 ## Python Bindings & CLI
 
@@ -69,24 +83,24 @@ cargo llvm-cov --lib --html             # HTML coverage report
 ### Rust Core (`src/`)
 
 - **`wasm_api.rs`** — All wasm-bindgen exports (parse, edit, build). WASM boundary; complex data crosses via JSON serialization, binary data (canvas pixels, audio) as raw bytes. **Edit/Build APIs** use a packed binary format: `[json_len:u32][json][blob_count:u32][blob_len:u32][blob_data]...` separating JSON property trees from binary blobs (Canvas png_data, Sound header+audio, etc.) referenced by `blobIndex` fields in the JSON. There are no separate "save" exports — all saving goes through the build APIs.
-- **`crypto/`** — MapleStory encryption: AES-256-ECB WZ key generation (`aes_encryption.rs`), Snow 2.0 stream cipher (`snow2.rs`), ChaCha20 stream cipher (`chacha20.rs`, RFC 7539 — used by MS file v2), byte-level custom cipher, CRC32 checksums. Four IV variants: GMS `[0x4D,0x23,0xC7,0x2B]`, EMS/MSEA `[0xB9,0x7D,0x63,0xE9]`, BMS/Classic `[0x00,0x00,0x00,0x00]`, plus user-provided custom IVs.
+- **`crypto/`** — MapleStory encryption: AES-256-ECB WZ key generation (`aes_encryption.rs`, with incremental block extension and a 1 MiB-capped process-wide cache for built-in GMS/MSEA IVs), Snow 2.0 stream cipher (`snow2.rs`), ChaCha20 stream cipher (`chacha20.rs`, RFC 7539 — used by MS file v2), byte-level custom cipher, CRC32 checksums. Four IV variants: GMS `[0x4D,0x23,0xC7,0x2B]`, EMS/MSEA `[0xB9,0x7D,0x63,0xE9]`, BMS/Classic `[0x00,0x00,0x00,0x00]`, plus user-provided custom IVs.
 - **`wz/`** — Binary format parsing:
-  - `file.rs` — Top-level WZ file: PKG1 header, 64-bit format detection (v770+), brute-force version detection (0–2000) with CRC32 validation. Also: `WzFileType` enum and `detect_file_type()` for distinguishing standard/hotfix/list formats, `parse_hotfix_data_wz()` for headerless Data.wz files. **Writing:** `WzFile::save()` (three-phase: serialize images → compute offsets → write), `save_with_image_data()` (phases 2–3 with pre-serialized blobs), `save_hotfix_data_wz()`.
-  - `binary_reader.rs` — Encrypted int/string/offset reading with lazy key generation.
-  - `binary_writer.rs` — Encrypted int/string/offset writing with string deduplication cache. `write_string_value()` (cache-aware), `write_wz_object_value()` (directory entry names), `write_wz_offset()` (encrypted offsets).
-  - `directory.rs` — Directory tree parsing (entry types 1–4: skip, string-ref, subdirectory, image). **Writing:** `generate_data()` (Phase 1: serialize images), `get_offsets()`/`get_img_offsets()` (Phase 2: offset calculation), `save_directory()` (Phase 3: write entry table), `attach_image_data()` (attach pre-serialized blobs for build-from-scratch flow).
-  - `image.rs` — IMG property tree parsing, produces `WzProperty` enum (16 variants: Null, Short, Int, Long, Float, Double, String, SubProperty, Canvas, Convex, Sound, Vector, Uol, Lua, RawData, Video).
-  - `image_writer.rs` — IMG property tree serialization (counterpart to `image.rs`). `write_image()` serializes a property tree to WZ binary. Handles all 16 property types including the 0x09 extended envelope for SubProperty, Canvas, Vector, Convex, Sound, UOL, RawData, Video.
+  - `file.rs` — Top-level WZ file: PKG1 header, 64-bit format detection (v770+), version probing (0–2000; `expected_version` is validated via directory + first-image header check before falling back), `WzFile::parse_reader()` for generic `Read + Seek` streams, and seek-based `WzArchive<R>` (O(1) path index, on-demand `read_image_bytes`/`parse_image`/`parse_image_lazy`/`parse_image_path`, 256 MiB per-entry `binary_reader::MAX_READ` guard). Also: `WzFileType` enum and `detect_file_type()`, `parse_hotfix_data_wz()`. **Writing (`write` feature):** `WzFile::save()` (three-phase), `save_with_image_data()`, `save_hotfix_data_wz()`.
+  - `binary_reader.rs` — Encrypted int/string/offset reading with single-alloc ASCII decoding, bulk UTF-16 reads, zero-decode `skip_wz_string`/`skip_string_block`, and `MAX_READ` (256 MiB) allocation guard.
+  - `binary_writer.rs` — Encrypted int/string/offset writing (`write` feature) with string deduplication cache. `write_string_value()` (cache-aware), `write_wz_object_value()` (directory entry names), `write_wz_offset()` (encrypted offsets).
+  - `directory.rs` — Directory tree parsing (entry types 1–4: skip, string-ref, subdirectory, image), `parse_strict()` (propagates subdirectory errors), `find_image()`, `list_image_paths()`. **Writing (`write` feature):** `generate_data()` (Phase 1), `get_offsets()`/`get_img_offsets()` (Phase 2), `save_directory()` (Phase 3), `attach_image_data()`.
+  - `image.rs` — IMG property tree parsing (`parse_image`, `parse_image_lazy`, `parse_image_path[_lazy]`, `parse_image_root_keys`, `parse_image_root_index`, `parse_image_value_at[_lazy]`) with per-image `0x09` tag caching, `Canvas`/`RawData`/`Video` path descent, `0x1B` IV fallback, and high-level single-IMG helpers (`detect_image_iv`, `parse_img_bytes`, `parse_img_lazy`, `parse_img_path_lazy`, `parse_img_root_keys`, `parse_img_root_index`, returning `ParsedImage` / `RootEntryIndex` with `detected_iv`).
+  - `image_writer.rs` — IMG property tree serialization (`write` feature, counterpart to `image.rs`). `write_image()` serializes a property tree to WZ binary. Handles all 16 property types including the 0x09 extended envelope for SubProperty, Canvas, Vector, Convex, Sound, UOL, RawData, Video.
   - `list_file.rs` — List.wz parser (pre-Big Bang path index). Different binary format: `[i32 len][u16 chars × len][u16 null]` entries, XOR-encrypted with WZ key (no incremental mask).
-  - `ms_file.rs` — v220+ `.ms` archive parsing and saving. Two format versions: **v1** (Snow2 stream cipher, version byte 2) and **v2** (ChaCha20 stream cipher, version byte 4). `parse_ms_file()` auto-detects v1/v2. `decrypt_entry_data()` dispatches decryption by version. `encrypt_entry_data()` and `build_ms_file()` accept an `MsVersion` parameter to select v1 or v2. V2 uses `ChaCha20StreamReader`/`ChaCha20StreamWriter` for entry tables (counter-resetting per 64-byte block) and only encrypts the first 1024 bytes of each entry. V2 salt encoding uses a `((a|0x4B)<<1)-a-75` transform with sign-extended high bytes. V2 header hash formula: `hashed_salt_len + raw_version_byte + 4 + entry_count + salt_u16_sum`.
-  - `properties/mod.rs` — `WzProperty` enum definition, serialization, and accessor helpers (`as_int`, `as_float`, `as_str`, `children`, `get`).
-  - `error.rs` — `WzError` enum (thiserror-derived) and `WzResult<T>` alias used throughout the crate.
+  - `ms_file.rs` — v220+ `.ms` archive parsing and saving (`ms` feature; writing gated by `write`). Two format versions: **v1** (Snow2 stream cipher, version byte 2) and **v2** (ChaCha20 stream cipher, version byte 4). `parse_ms_file()` auto-detects v1/v2. `decrypt_entry_data()` dispatches decryption by version. `encrypt_entry_data()` and `build_ms_file()` accept an `MsVersion` parameter to select v1 or v2. V2 uses `ChaCha20StreamReader`/`ChaCha20StreamWriter` for entry tables (counter-resetting per 64-byte block) and only encrypts the first 1024 bytes of each entry. V2 salt encoding uses a `((a|0x4B)<<1)-a-75` transform with sign-extended high bytes. V2 header hash formula: `hashed_salt_len + raw_version_byte + 4 + entry_count + salt_u16_sum`.
+  - `properties/mod.rs` — Compact `WzProperty` enum (`size_of::<WzProperty>() <= 32 B`; heavy payloads boxed in `CanvasProperty`, `SoundProperty`, `RawDataProperty`, `VideoProperty`, `Lua(Box<BlobData>)`), zero-copy `BlobData` (`CanvasData` alias), typed accessors (`as_int`, `as_int_coerced`, `as_float`, `as_str`, `as_vector`, `as_canvas`/`as_sound`/`as_raw_data`/`as_video`/`as_lua`, `children`, `children_mut`, `get`, `get_path`), and `get_property_path` / `resolve_uol` / `resolve_uol_with_path` (32-hop cycle guard).
+  - `error.rs` — `WzError` enum (thiserror-derived, including `InvalidCanvasDimensions`, `InsufficientPixelData`, `ImageNotFound`) and `WzResult<T>` alias used throughout the crate.
   - `header.rs` — `WzHeader` struct: PKG1 magic + file_size + data_start + copyright. `parse()` / `write()` for roundtrip.
-  - `keys.rs` — `WzKey`: lazy XOR key stream. Wraps IV + optional user key; grows its buffer on demand via `ensure_size()`. `Index` trait requires `ensure_size` first (panics if not pre-grown).
+  - `keys.rs` — `WzKey`: lazy XOR key stream with incremental 4 KiB growth, static zero-IV fast path, and shared 1 MiB built-in IV cache (falling back to owned storage beyond 1 MiB). `Index` trait requires `ensure_size` first (panics if not pre-grown).
   - `mcv.rs` — MCV0 video container header parser (KMST v1181+). FourCC is XOR-decoded with `0xA5A5A5A5`. Exposed to TypeScript as `McvHeaderInfo` via `wasm_api.rs`.
   - `types.rs` — Core enums: `WzMapleVersion` (Gms/Ems/Bms/Custom → IV bytes), `WzDirectoryType` (entry types 1–4), `WzPngFormat` (14 variants + Unknown; `from_raw(low, high)` / `format_id()` / `raw_data_size()` helpers).
   - `test_utils.rs` — Shared test helpers: `dummy_header()`, `make_reader()`, WZ encoding helpers (`encode_wz_ascii()`, `encode_wz_offset()`), image data builders. Used across `binary_reader`, `binary_writer`, `directory`, `image`, and `image_writer` tests.
-- **`image/`** — Pixel format decoders and encoders. `pixel.rs`/`dxt.rs` decode to RGBA8888; `encode.rs` encodes RGBA8888 back to WZ formats (BGRA4444, BGRA8888, ARGB1555, RGB565, R16, A8, RGBA1010102, RGBA32Float) and zlib-compresses raw data via `compress_png_data()`. DXT/BC encoding is not supported — use BGRA8888 for imported images.
+- **`image/`** — Pixel format decoders and encoders. `mod.rs` provides `decompress_png_data[_with_hint]`, `decode_canvas_pixels`, and `decode_canvas_auto` / `CanvasProperty::decode_rgba` (`DecodeOptions` with automatic zlib vs. encrypted-chunk detection, GMS/MSEA/custom-key fallback, and `scale < 32` validation). `pixel.rs`/`dxt.rs` (`dxt` feature for DXT1/BC1 and BC7 via `texture2ddecoder`; DXT3/DXT5 are built-in) decode to RGBA8888; `encode.rs` (`write` feature) encodes RGBA8888 back to WZ formats (BGRA4444, BGRA8888, ARGB1555, RGB565, R16, A8, RGBA1010102, RGBA32Float) and zlib-compresses raw data via `compress_png_data()`. DXT/BC encoding is not supported — use BGRA8888 for imported images.
 
 ### TypeScript Wrapper (`ts-wrapper/src/`)
 
@@ -143,9 +157,9 @@ Browser-based WZ file viewer/editor. Modular JS in `demo/js/`:
 - **String deduplication cache:** `WzBinaryWriter.string_cache` must be cleared between writing different images (prevents cross-image offset references). Already handled by `write_image()` and `WzFile::save()`.
 - **Custom IV support:** All parsing and building functions accept an optional user-provided 4-byte IV (`custom_iv`), enabling decryption of region-specific files beyond the three built-in IV variants. The `WzMapleVersion::Custom` variant carries arbitrary IV bytes.
 - **Hybrid IV preservation:** Some WZ files (JMS/KMS/CMS) use different encryption for directory vs. image data. `WzFile` stores the detected `iv`, and each `WzImageEntry` can store its own optional `iv` that overrides the directory-level one. This is preserved across parse → build roundtrips.
-- **Validation limits:** `MAX_WZ_STRING_LEN`, `MAX_PROPERTY_COUNT`, `MAX_DIRECTORY_ENTRIES`, `MAX_CONVEX_POINTS` in `wz/mod.rs` guard against corrupt/malicious inputs during parsing.
-
-- **Lazy key generation:** WZ decryption keys computed on first use, cached in `WzBinaryReader`.
+- **Validation limits:** `MAX_WZ_STRING_LEN`, `MAX_PROPERTY_COUNT`, `MAX_DIRECTORY_ENTRIES`, `MAX_CONVEX_POINTS` in `wz/mod.rs` and `MAX_READ` (256 MiB) in `wz/binary_reader.rs` guard against corrupt/malicious inputs during parsing and single-entry archive reads.
+- **Cargo feature gating:** Keep `--no-default-features` compiling cleanly for read-only consumers; gate serde derives, XML, MS, writing, and DXT1/BC7 decoding behind their respective Cargo features (`wasm` enables all of them).
+- **Lazy key generation & shared cache:** Built-in GMS/MSEA IVs share a process-wide keystream cache (capped at 1 MiB, falling back to owned per-instance storage beyond the cap); zero IV uses a static zero slice; custom IVs grow incrementally in 4 KiB blocks.
 - **JSON for structured data, raw bytes for binary:** WASM boundary uses JSON serialization for trees, `Uint8Array` for pixels/audio.
 - **Canvas decode returns `[width_le32, height_le32, ...rgba_bytes]`** — first 8 bytes are little-endian dimensions.
 - **Version detection is brute-force:** Iterates patch versions 0–2000, validates via CRC32 hash against header.
