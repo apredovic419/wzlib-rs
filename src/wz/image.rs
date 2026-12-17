@@ -24,7 +24,12 @@ fn try_iv_fallback<R: Read + Seek>(
     offset: u64,
     read_prop_string: impl Fn(&mut WzBinaryReader<R>) -> Result<String, WzError>,
 ) -> WzResult<Vec<(String, WzProperty)>> {
+    let initial_iv = reader.wz_key.iv();
+    let has_custom_user_key = reader.wz_key.has_custom_user_key();
     for &iv in &KNOWN_IVS {
+        if !has_custom_user_key && iv == initial_iv {
+            continue;
+        }
         reader.wz_key = WzKey::new(iv);
         if let Ok(s) = read_prop_string(reader) {
             if s == "Property" {
@@ -160,7 +165,12 @@ fn locate_root_property_list<R: Read + Seek>(reader: &mut WzBinaryReader<R>) -> 
             if prop_str == "Property" && val == 0 {
                 return Ok(offset);
             }
+            let initial_iv = reader.wz_key.iv();
+            let has_custom_user_key = reader.wz_key.has_custom_user_key();
             for &iv in &KNOWN_IVS {
+                if !has_custom_user_key && iv == initial_iv {
+                    continue;
+                }
                 reader.wz_key = WzKey::new(iv);
                 reader.seek(pos_after_header)?;
                 if let Ok(s) = reader.read_wz_string() {
