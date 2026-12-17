@@ -49,18 +49,20 @@ cd wzlib-py && pip install -e .
 # wzlib-py tests
 cd wzlib-py && pytest tests/
 
-# wzltool CLI — inspect and edit WZ/IMG files
-wzltool info <file>                          # File info
+# wzltool CLI — inspect and edit WZ/IMG/MS files
+wzltool info <file>                          # File info (.wz, .ms, .img)
 wzltool ls <file> [path]                     # List images or properties
 wzltool tree <file> [path] [--depth N]       # Property tree
-wzltool get <file> <path> [<path2> ...]      # Get one or more values
-wzltool set <file> <path> <value> [-o out]   # Set value
-wzltool add <file> <path> <value> [-o out]   # Add node
+wzltool get <file> <path> [<path2> ...]      # Get one or more values (partial read on single path)
+wzltool set <file> <path> <value> [-o out]   # Set scalar, Vector, or Canvas PNG
+wzltool add <file> <path> [value] [-t type]  # Add any of the 16 WZ node types
 wzltool rm <file> <path> [-o out]            # Remove node
 wzltool patch <file> --ops '<json>' [-o out] # Batch get/set/add/rm (one save)
-wzltool extract <file> <path> -o <out>       # Extract canvas/sound
+wzltool extract <file> <path> -o <out>       # Extract canvas (built-in PNG), sound, or raw binary
+wzltool export <archive> -o <dir>            # Bulk export .wz/.ms to XML or raw .img
+wzltool build <dir> -o <out.wz|out.ms>       # Build .wz or .ms archive from directory
 # Add --json before subcommand for machine-readable output
-# Add -V gms/ems/bms for encryption version (default: bms)
+# Add -V auto/gms/ems/bms for encryption version (default: auto)
 ```
 
 See `skill/SKILL.md` for full CLI documentation and WZ file operation workflows.
