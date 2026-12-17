@@ -2177,6 +2177,17 @@ class TestReviewFixes:
         with pytest.raises(ValueError, match="Lua"):
             img.add("nested_lua", {"l": b"return 1"})
 
+        # Failed nested Lua with create_parents=True must not leave orphan parent nodes behind
+        clean_img = WzImage.new("bms")
+        with pytest.raises(ValueError, match="Lua"):
+            clean_img.set_property("p1/p2/l", b"return 1", create_parents=True)
+        assert clean_img.get("p1") is None and len(clean_img) == 0
+
+        clean_sub = clean_img.add_subproperty("holder")
+        with pytest.raises(ValueError, match="Lua"):
+            clean_sub.set_property("a/b/l", b"return 1", create_parents=True)
+        assert clean_sub.get("a") is None and len(clean_sub) == 0
+
         # Roundtrip non-Lua tree cleanly
         rebuilt = WzImage.from_bytes(img.build())
         assert rebuilt["cv/2"].as_vec() == (5, 6)
@@ -2221,6 +2232,12 @@ class TestReviewFixes:
         with pytest.raises(ValueError, match="exceed i32::MAX"):
             c.replace_canvas(b"", 2**31, 1)
 
+        # u32 width*height product overflow (65536 * 65536 wraps u32 to 0) must not bypass length check
+        with pytest.raises(ValueError, match="RGBA buffer too short"):
+            img.add_canvas("u32_wrap", b"\x00" * 16, 65536, 65536)
+        with pytest.raises(ValueError, match="RGBA buffer too short"):
+            c.replace_canvas(b"\x00" * 16, 65536, 65536)
+
     def test_cli_parse_bytes_input_clear_error(self, tmp_path, monkeypatch, capsys):
         """Misspelled file path on binary add reports a clear error instead of raw fromhex."""
         img = WzImage.new("bms")
@@ -2235,3 +2252,84 @@ class TestReviewFixes:
         )
         assert code != 0
         assert "Not an existing file or valid hex string" in err
+
+    def test_outlink_image_to_shard_hint_skips_rescan_and_recovers_on_move(self, tmp_path):
+        """Image-to-shard hint jumps directly to target shard (>32 shards) and falls back if moved."""
+        import os
+
+        canvas_dir = tmp_path / "_Canvas"
+        canvas_dir.mkdir()
+
+        empty_img = WzImage.new("gms")
+        empty_img.add("dummy", 1)
+        empty_bytes = empty_img.build()
+
+        shard39_img = WzImage.new("gms")
+        shard39_img.add_subproperty("stand").add_canvas("0", bytes([44, 55, 66, 255]), 1, 1)
+        shard39_img_b = WzImage.new("gms")
+        shard39_img_b.add_subproperty("stand").add_canvas("0", bytes([77, 88, 99, 255]), 1, 1)
+
+        for idx in range(40):
+            if idx == 39:
+                entries = [("late_a.img", shard39_img.build()), ("late_b.img", shard39_img_b.build())]
+            else:
+                entries = [(f"pad_{idx}.img", empty_bytes)]
+            WzFile.build_to_file(
+                entries,
+                str(canvas_dir / f"_Canvas_{idx:03d}.wz"),
+                version="gms",
+                patch_version=83,
+            )
+
+        npc_img = WzImage.new("gms")
+        ca = npc_img.add_subproperty("a").add_canvas("0", bytes([0, 0, 0, 0]), 1, 1)
+        ca.add("_outlink", "Npc/_Canvas/late_a.img/stand/0")
+        cb = npc_img.add_subproperty("b").add_canvas("0", bytes([0, 0, 0, 0]), 1, 1)
+        cb.add("_outlink", "Npc/_Canvas/late_b.img/stand/0")
+        npc_wz = tmp_path / "Npc.wz"
+        WzFile.build_to_file(
+            [("0900012.img", npc_img.build())],
+            str(npc_wz),
+            version="gms",
+            patch_version=83,
+        )
+
+        wz = WzFile.open(str(npc_wz))
+        # First lookup scans shards 0..39 and indexes every opened shard's image list
+        rgba_a, w, h = wz.image("0900012.img")["a/0"].decode_canvas(strict=True)
+        assert (w, h) == (1, 1) and rgba_a == bytes([44, 55, 66, 255])
+
+        # Lock shard 1 (which was evicted from the 32-slot LRU): subsequent lookups of both
+        # `late_a.img` and sibling `late_b.img` must jump directly to shard 39 without touching shard 1.
+        shard1 = canvas_dir / "_Canvas_001.wz"
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            shard1.chmod(0o000)
+        try:
+            rgba_a2, _, _ = wz.image("0900012.img")["a/0"].decode_canvas(strict=True)
+            assert rgba_a2 == bytes([44, 55, 66, 255])
+            rgba_b, _, _ = wz.image("0900012.img")["b/0"].decode_canvas(strict=True)
+            assert rgba_b == bytes([77, 88, 99, 255])
+        finally:
+            shard1.chmod(0o600)
+
+        # Move `late_a.img` from shard 39 to shard 5 with new pixels (2x1 so file length changes):
+        # stale hint must be invalidated and fall back to scanning shards.
+        moved_img = WzImage.new("gms")
+        moved_img.add_subproperty("stand").add_canvas(
+            "0", bytes([1, 2, 3, 255, 4, 5, 6, 255]), 2, 1
+        )
+        WzFile.build_to_file(
+            [("late_b.img", shard39_img_b.build())],
+            str(canvas_dir / "_Canvas_039.wz"),
+            version="gms",
+            patch_version=83,
+        )
+        WzFile.build_to_file(
+            [("pad_5.img", empty_bytes), ("late_a.img", moved_img.build())],
+            str(canvas_dir / "_Canvas_005.wz"),
+            version="gms",
+            patch_version=83,
+        )
+
+        rgba_moved, w2, h2 = wz.image("0900012.img")["a/0"].decode_canvas(strict=True)
+        assert (w2, h2) == (2, 1) and rgba_moved[:4] == bytes([1, 2, 3, 255])

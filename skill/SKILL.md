@@ -81,7 +81,7 @@ wzltool rm <file> <path> [-o output]
 - `-o` / `--output`: write to a different file (default: overwrite input)
 - `-t` / `--type`:
   - On `add`: sets the new node's WZ type — `null`, `short`, `int`, `long`, `float`, `double`, `string`, `uol`, `lua`, `vector`, `subproperty`, `convex`, `canvas`, `sound`, `rawdata`, `video`
-  - On `set`: only controls how the CLI literal `<value>` is parsed (e.g. `-t string` keeps `"123"` as text); the existing node's WZ type is preserved (e.g. `Short` stays `Short`, `Double` stays `Double`, `UOL` stays `UOL`). To replace a node with a different WZ type, use `add -t <type>`
+  - On `set`: only controls how the CLI literal `<value>` is parsed (e.g. `-t string` keeps `"123"` as text). When the parsed value matches the existing node's value family, the node's WZ type is preserved (`Short`/`Long` stay `Short`/`Long` for ints, `Double` stays `Double` for floats, `UOL` stays `UOL` for strings); otherwise the node changes type to match the parsed value (e.g. setting an int on a `Double` turns it into `Int`, or `-t double` on an `Int` turns it into `Float`). To explicitly replace a node with a specific WZ type, use `add -t <type>`
 - Without `-t`, values are auto-detected: integers → Int, decimals → Float, otherwise → String
 - For large integers (> i32), use `-t long`
 - **Container nodes**: omit `<value>` (or pass JSON) to create empty containers:

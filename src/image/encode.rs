@@ -14,11 +14,18 @@ pub fn encode_pixels(
     height: u32,
     format: WzPngFormat,
 ) -> WzResult<Vec<u8>> {
-    let pixel_count = (width * height) as usize;
-    if rgba.len() < pixel_count * 4 {
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| {
+            WzError::Custom(format!("Canvas dimensions {}x{} overflow", width, height))
+        })?;
+    let expected_bytes = pixel_count.checked_mul(4).ok_or_else(|| {
+        WzError::Custom(format!("Canvas dimensions {}x{} overflow", width, height))
+    })?;
+    if rgba.len() < expected_bytes {
         return Err(WzError::Custom(format!(
             "RGBA data too short: need {} bytes, got {}",
-            pixel_count * 4,
+            expected_bytes,
             rgba.len()
         )));
     }
@@ -267,6 +274,12 @@ mod tests {
     #[test]
     fn test_short_input_rejected() {
         assert!(encode_pixels(&[0; 3], 1, 1, WzPngFormat::Bgra8888).is_err());
+    }
+
+    #[test]
+    fn test_dimensions_u32_product_overflow_rejected() {
+        // 65536 * 65536 overflows u32 to 0; checked usize multiplication must reject short buffers.
+        assert!(encode_pixels(&[0; 16], 65536, 65536, WzPngFormat::Bgra8888).is_err());
     }
 
     // ── compress → decompress roundtrip ──────────────────────────────

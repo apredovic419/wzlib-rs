@@ -162,9 +162,14 @@ pub fn set_property_at_path(
         .split_last()
         .ok_or_else(|| PyValueError::new_err("Property path must not be empty"))?;
 
+    if (initial_inside_container || !parents.is_empty()) && matches!(prop, WzProperty::Lua(_)) {
+        return Err(PyValueError::new_err(
+            "Lua property can only exist as the sole root property of a WzImage, not inside a container node",
+        ));
+    }
+
     let mut cur = children;
     let mut hints = Vec::with_capacity(parts.len());
-    let mut inside_container = initial_inside_container;
     let mut parent_is_convex = initial_parent_is_convex;
 
     for (i, &seg) in parents.iter().enumerate() {
@@ -194,7 +199,6 @@ pub fn set_property_at_path(
         hints.push(idx);
         let type_name = prop_type_name(&cur[idx].1);
         parent_is_convex = matches!(cur[idx].1, WzProperty::Convex { .. });
-        inside_container = true;
         cur = cur[idx].1.children_mut().ok_or_else(|| {
             PyValueError::new_err(format!(
                 "'{}' is a leaf node ({}), cannot add children",
@@ -204,11 +208,6 @@ pub fn set_property_at_path(
         })?;
     }
 
-    if inside_container && matches!(prop, WzProperty::Lua(_)) {
-        return Err(PyValueError::new_err(
-            "Lua property can only exist as the sole root property of a WzImage, not inside a container node",
-        ));
-    }
     if parent_is_convex && !matches!(prop, WzProperty::Vector { .. }) {
         return Err(PyValueError::new_err(format!(
             "Convex container only accepts Vector children, got {}",
