@@ -4,7 +4,17 @@ import pytest
 import tempfile
 import os
 
-from wzlib import WzFile, WzImage, WzNode
+from wzlib import (
+    MsFile,
+    WzFile,
+    WzImage,
+    WzNode,
+    build_ms_file,
+    detect_image_iv,
+    parse_img_path_lazy,
+    parse_img_root_keys,
+    parse_ms_file,
+)
 
 
 # ── Test Fixtures ─────────────────────────────────────────────────────────────
@@ -1010,3 +1020,940 @@ class TestCollectBuildInputsConflict:
             "UI/UIWindow.img",
             "UI/Sub/Deep.img",
         ]
+
+
+# ── 0.1.6 Canvas decoding, scale, to_png, and _outlink shard cache ───────────
+
+
+def _wz_keystream(version: str, length: int = 64) -> bytes:
+    """Derive the exact WZ AES keystream for a version using WzImage string encryption."""
+    img = WzImage.new(version)
+    img.add("k", "A" * length)
+    raw = img.build()
+    enc = raw[-length:]
+    return bytes(b ^ ord("A") ^ ((0xAA + i) & 0xFF) for i, b in enumerate(enc))
+
+
+def _encode_wz_ascii_bms(text: str) -> bytes:
+    out = bytearray([(-len(text)) & 0xFF])
+    mask = 0xAA
+    for ch in text:
+        out.append(ord(ch) ^ mask)
+        mask = (mask + 1) & 0xFF
+    return bytes(out)
+
+
+def _build_raw_canvas_img(
+    width: int,
+    height: int,
+    format_id: int,
+    scale: int,
+    png_data: bytes,
+    prop_name: str = "c",
+) -> bytes:
+    """Build a raw BMS-header WzImage containing one Canvas with exact binary fields."""
+    import struct
+
+    def c_int(v: int) -> bytes:
+        if -127 <= v <= 127:
+            return struct.pack("<b", v)
+        return b"\x80" + struct.pack("<i", v)
+
+    canvas_inner = bytearray()
+    canvas_inner.append(0x73)
+    canvas_inner.extend(_encode_wz_ascii_bms("Canvas"))
+    canvas_inner.append(0)  # separator
+    canvas_inner.append(0)  # has_children = 0
+    canvas_inner.extend(c_int(width))
+    canvas_inner.extend(c_int(height))
+    canvas_inner.extend(c_int(format_id))
+    canvas_inner.extend(c_int(scale))
+    canvas_inner.extend(struct.pack("<i", 0))  # zero padding
+    canvas_inner.extend(struct.pack("<i", len(png_data) + 1))
+    canvas_inner.append(0)  # header byte
+    canvas_inner.extend(png_data)
+
+    img = bytearray()
+    img.append(0x73)
+    img.extend(_encode_wz_ascii_bms("Property"))
+    img.extend(struct.pack("<H", 0))
+    img.append(1)  # property count = 1
+    img.append(0x73)
+    img.extend(_encode_wz_ascii_bms(prop_name))
+    img.append(0x09)
+    img.extend(struct.pack("<I", len(canvas_inner)))
+    img.extend(canvas_inner)
+    return bytes(img)
+
+
+def _encrypt_chunked_zlib(zlib_bytes: bytes, key: bytes, chunks: int = 2) -> bytes:
+    """Split zlib_bytes into chunk-encrypted list.wz blocks: [len:i32][chunk ^ key]."""
+    import struct
+
+    out = bytearray()
+    step = max(1, len(zlib_bytes) // chunks)
+    pos = 0
+    while pos < len(zlib_bytes):
+        chunk = zlib_bytes[pos : pos + step]
+        pos += len(chunk)
+        out.extend(struct.pack("<i", len(chunk)))
+        out.extend(bytes(a ^ b for a, b in zip(chunk, key[: len(chunk)])))
+    return bytes(out)
+
+
+def _decode_png_to_rgba(png_bytes: bytes):
+    """Verify PNG bytes with Pillow and return (rgba_bytes, width, height)."""
+    import io
+    from PIL import Image
+
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    return im.tobytes(), im.width, im.height
+
+
+class TestCanvasDecodeAndPng:
+    """Tests for GMS/MSEA chunk-encrypted Canvas decoding, scale, to_png(), and _outlink."""
+
+    @pytest.mark.parametrize("enc_version", ["gms", "ems"])
+    def test_encrypted_chunked_canvas_decode_and_to_png(self, enc_version):
+        """GMS/MSEA chunk-encrypted canvas decodes via decode_canvas() and to_png(),
+        even when the enclosing image header is BMS (zero IV)."""
+        import zlib
+
+        # 2x2 BGRA8888: red, green, blue, semi-transparent white
+        bgra = bytes([
+            0, 0, 255, 255,    # B=0, G=0, R=255, A=255 → RGBA (255, 0, 0, 255)
+            0, 255, 0, 255,    # green
+            255, 0, 0, 255,    # blue
+            255, 255, 255, 128,
+        ])
+        expected_rgba = bytes([
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+            255, 255, 255, 128,
+        ])
+        zlib_blob = zlib.compress(bgra)
+        key = _wz_keystream(enc_version, max(64, len(zlib_blob)))
+        chunked = _encrypt_chunked_zlib(zlib_blob, key, chunks=2)
+
+        raw_img = _build_raw_canvas_img(2, 2, format_id=2, scale=0, png_data=chunked)
+        # Image header is BMS, so node.iv == [0,0,0,0] — decode_canvas_auto must auto-detect!
+        img = WzImage.from_bytes(raw_img, version="bms")
+        node = img["c"]
+
+        assert node.canvas_size() == (2, 2)
+        assert node.canvas_format() == 2
+        assert node.canvas_scale() == 0
+
+        rgba, w, h = node.decode_canvas(strict=True)
+        assert (w, h) == (2, 2)
+        assert rgba == expected_rgba
+
+        png_bytes = node.to_png(strict=True)
+        png_rgba, pw, ph = _decode_png_to_rgba(png_bytes)
+        assert (pw, ph) == (2, 2)
+        assert png_rgba == expected_rgba
+
+    def test_scaled_canvas_upscaling(self):
+        """Canvas with scale=1 (stored at 2x2) upscales to 4x4 in decode_canvas and to_png."""
+        import zlib
+
+        # 2x2 BGRA8888: red, green, blue, white
+        small_bgra = bytes([
+            0, 0, 255, 255,
+            0, 255, 0, 255,
+            255, 0, 0, 255,
+            255, 255, 255, 255,
+        ])
+        raw_img = _build_raw_canvas_img(4, 4, format_id=2, scale=1, png_data=zlib.compress(small_bgra))
+        img = WzImage.from_bytes(raw_img, version="bms")
+        node = img["c"]
+
+        assert node.canvas_size() == (4, 4)
+        assert node.canvas_scale() == 1
+
+        rgba, w, h = node.decode_canvas(strict=True)
+        assert (w, h) == (4, 4)
+        assert len(rgba) == 4 * 4 * 4
+        # Top-left 2x2 block is red; bottom-right pixel (3,3) is white.
+        assert rgba[0:4] == bytes([255, 0, 0, 255])
+        assert rgba[(3 * 4 + 3) * 4 : (3 * 4 + 3) * 4 + 4] == bytes([255, 255, 255, 255])
+
+        png_rgba, pw, ph = _decode_png_to_rgba(node.to_png(strict=True))
+        assert (pw, ph) == (4, 4)
+        assert png_rgba == rgba
+
+    def test_decode_canvas_strict_rejects_short_payload(self):
+        import zlib
+
+        # 2x2 BGRA8888 needs 16 bytes, provide only 8
+        raw_img = _build_raw_canvas_img(2, 2, format_id=2, scale=0, png_data=zlib.compress(b"\xff" * 8))
+        node = WzImage.from_bytes(raw_img, version="bms")["c"]
+
+        rgba, w, h = node.decode_canvas(strict=False)
+        assert (w, h) == (2, 2) and len(rgba) == 16
+        with pytest.raises(RuntimeError):
+            node.decode_canvas(strict=True)
+
+    def test_outlink_canvas_cached_shard_and_invalidation(self, tmp_path):
+        """_outlink resolves from _Canvas/_Canvas_000.wz via cached WzArchive and invalidates on update."""
+        canvas_dir = tmp_path / "_Canvas"
+        canvas_dir.mkdir()
+
+        def write_shard(pixel_rgba: bytes):
+            shard_img = WzImage.new("gms")
+            stand = shard_img.add_subproperty("stand")
+            stand.add_canvas("0", pixel_rgba, 1, 1)
+            WzFile.build_to_file(
+                [("0900012.img", shard_img.build())],
+                str(canvas_dir / "_Canvas_000.wz"),
+                version="gms",
+                patch_version=83,
+            )
+
+        write_shard(bytes([10, 20, 30, 255]))
+
+        npc_img = WzImage.new("gms")
+        c = npc_img.add_subproperty("stand").add_canvas("0", bytes([0, 0, 0, 0]), 1, 1)
+        c.add("_outlink", "Npc/_Canvas/0900012.img/stand/0")
+        npc_wz_path = tmp_path / "Npc.wz"
+        WzFile.build_to_file(
+            [("0900012.img", npc_img.build())],
+            str(npc_wz_path),
+            version="gms",
+            patch_version=83,
+        )
+
+        wz = WzFile.open(str(npc_wz_path))
+        node = wz.image("0900012.img")["stand/0"]
+        rgba, w, h = node.decode_canvas()
+        assert (w, h) == (1, 1)
+        assert rgba == bytes([10, 20, 30, 255])
+
+        png_rgba, pw, ph = _decode_png_to_rgba(node.to_png())
+        assert (pw, ph) == (1, 1) and png_rgba == bytes([10, 20, 30, 255])
+
+        # Overwrite shard with a different pixel size (2x1) so file length changes → cache invalidates.
+        shard_img2 = WzImage.new("gms")
+        shard_img2.add_subproperty("stand").add_canvas(
+            "0", bytes([99, 88, 77, 255, 11, 22, 33, 255]), 2, 1
+        )
+        WzFile.build_to_file(
+            [("0900012.img", shard_img2.build())],
+            str(canvas_dir / "_Canvas_000.wz"),
+            version="gms",
+            patch_version=83,
+        )
+        rgba2, w2, h2 = node.decode_canvas()
+        assert (w2, h2) == (2, 1)
+        assert rgba2[:4] == bytes([99, 88, 77, 255])
+
+
+# ── Tree construction, set_property, container protocol, UOL ─────────────────
+
+
+class TestTreeBuildersAndContainerProtocol:
+    """Tests for constructing all 16 WZ node types from scratch and Pythonic container access."""
+
+    def test_build_all_node_types_and_binary_roundtrip(self):
+        img = WzImage.new("gms")
+        assert img.version() == "gms"
+        assert len(img) == 0
+
+        # Scalars + Null + UOL + Vector
+        img.add_typed("nullProp", "null")
+        img.add_typed("s", "short", -12)
+        img.add_typed("i", "int", 123456)
+        img.add_typed("l", "long", 10_000_000_000)
+        img.add_typed("f", "float", 1.5)
+        img.add_typed("d", "double", 2.25)
+        img.add_typed("str", "string", " 42 ")
+        img.add_vector("vec", -16, 32)
+
+        # SubProperty + set_property(create_parents=True)
+        info = img.add_subproperty("info")
+        info.add("hp", 5000)
+        deep = img.set_property("stand/0/delay", 120, type_hint="int", create_parents=True)
+        assert deep.path == "stand/0/delay"
+        assert deep.as_int() == 120
+
+        # Canvas (RGBA + PNG) with child vector
+        rgba = bytes([255, 0, 128, 255, 0, 255, 64, 200])
+        canvas = img.get("stand").add_canvas_rgba("frame0", rgba, 2, 1)
+        canvas.add_vector("origin", 10, 20)
+        png_bytes = canvas.to_png()
+        canvas2 = img.get("stand").add_canvas_png("frame1", png_bytes, format=1)
+        assert canvas2.canvas_format() == 1
+
+        # Convex
+        convex = img.add_convex("bounds", [(0, 0), (10, 20), (-5, 5)])
+        assert convex.node_type() == "Convex"
+        assert len(convex) == 3
+
+        # Sound
+        audio_payload = b"ID3\x03\x00fake-mp3-audio-payload"
+        sound = img.add_sound("bgm", audio_payload, duration_ms=1234)
+        assert sound.node_type() == "Sound"
+        assert sound.sound_duration() == 1234
+        assert sound.extract_sound() == audio_payload
+
+        # RawData (raw_type=1 supports child properties)
+        raw = img.add_raw_data("rawNode", b"\xde\xad\xbe\xef", raw_type=1)
+        raw.add("tag", "v1")
+        assert raw.raw_data_type() == 1
+        assert raw.extract_raw_data() == b"\xde\xad\xbe\xef"
+
+        # Video (with child property)
+        vid = img.add_video("intro", b"\x01\x02\x03\x04\x05", video_type=2)
+        vid.add("fps", 30)
+        assert vid.video_type() == 2
+        assert vid.extract_video() == b"\x01\x02\x03\x04\x05"
+
+        # UOL link
+        img.get("stand").add_typed("link", "uol", "../info/hp")
+
+        # Binary serialize & re-parse
+        blob = img.build()
+        img2 = WzImage.from_bytes(blob, version="auto")
+        assert img2.version() == "gms"
+
+        assert img2["nullProp"].node_type() == "Null"
+        assert img2["s"].as_int() == -12 and img2["s"].node_type() == "Short"
+        assert img2["i"].as_int() == 123456
+        assert img2["l"].as_int() == 10_000_000_000
+        assert abs(img2["f"].as_float() - 1.5) < 1e-5
+        assert abs(img2["d"].as_float() - 2.25) < 1e-12
+        assert img2["str"].as_int_coerced() == 42
+        assert img2["vec"].as_vec() == (-16, 32)
+        assert img2["info/hp"].as_int() == 5000
+        assert img2["stand/0/delay"].as_int() == 120
+
+        # Canvas roundtrip
+        c_rt = img2["stand/frame0"]
+        assert c_rt["origin"].as_vec() == (10, 20)
+        dec_rgba, cw, ch = c_rt.decode_canvas(strict=True)
+        assert (cw, ch) == (2, 1) and dec_rgba == rgba
+
+        # Convex roundtrip
+        assert img2["bounds"].node_type() == "Convex"
+        assert [n.as_vec() for n in img2["bounds"].values()] == [(0, 0), (10, 20), (-5, 5)]
+
+        # Sound roundtrip
+        assert img2["bgm"].sound_duration() == 1234
+        assert img2["bgm"].extract_sound() == audio_payload
+
+        # RawData roundtrip
+        assert img2["rawNode"].raw_data_type() == 1
+        assert img2["rawNode"].extract_raw_data() == b"\xde\xad\xbe\xef"
+        assert img2["rawNode"]["tag"].as_str() == "v1"
+
+        # Video roundtrip
+        assert img2["intro"].video_type() == 2
+        assert img2["intro"].extract_video() == b"\x01\x02\x03\x04\x05"
+        assert img2["intro"]["fps"].as_int() == 30
+
+        # UOL resolution (both image & node)
+        resolved = img2.resolve_uol("stand/link")
+        assert resolved is not None and resolved.path == "info/hp" and resolved.as_int() == 5000
+        resolved2 = img2["stand/link"].resolve_uol()
+        assert resolved2 is not None and resolved2.as_int() == 5000
+
+    def test_set_property_all_container_types_and_errors(self):
+        img = WzImage("bms")
+        img.set_property("sub", {"a": 1, "b": "two"}, type_hint="subproperty")
+        assert img["sub/a"].as_int() == 1
+        assert img["sub/b"].as_str() == "two"
+
+        img.set_property("sub/c", None, type_hint="canvas")
+        assert img["sub/c"].node_type() == "Canvas"
+        assert img["sub/c"].canvas_size() == (1, 1)
+
+        img.set_property("sub/cv", [(1, 2), (3, 4)], type_hint="convex")
+        assert img["sub/cv"].node_type() == "Convex"
+        assert len(img["sub/cv"]) == 2
+
+        img.set_property("sub/rd", {"data": b"xyz", "raw_type": 1}, type_hint="rawdata")
+        assert img["sub/rd"].extract_raw_data() == b"xyz"
+
+        img.set_property("sub/vd", {"data": b"vid", "video_type": 3}, type_hint="video")
+        assert img["sub/vd"].extract_video() == b"vid"
+        assert img["sub/vd"].video_type() == 3
+
+        # Updating vector via set()
+        v = img.set_property("sub/v", "7, -9", type_hint="vector")
+        assert v.as_vec() == (7, -9)
+        v.set((100, 200))
+        assert img["sub/v"].as_vec() == (100, 200)
+        v.set({"x": -1, "y": -2})
+        assert img["sub/v"].as_vec() == (-1, -2)
+
+        # Missing parent raises when create_parents=False
+        with pytest.raises(ValueError, match="Parent path"):
+            img.set_property("missing/child", 1)
+
+    def test_container_protocol_and_hint_invalidation_after_remove(self):
+        img = WzImage.new("bms")
+        for i in range(20):
+            img.add(f"k{i}", i)
+
+        assert len(img) == 20
+        assert "k0" in img and "k19" in img and "k99" not in img
+        assert list(img) == [f"k{i}" for i in range(20)]
+        assert img.keys() == list(img)
+        assert [(k, n.as_int()) for k, n in img.items()] == [(f"k{i}", i) for i in range(20)]
+
+        # Grab a handle with index_hint=[15], then remove earlier siblings so index shifts.
+        n15 = img["k15"]
+        assert n15.as_int() == 15
+        for i in range(10):
+            assert img.remove(f"k{i}") is True
+        # Hint fallback must still locate k15 accurately.
+        assert n15.as_int() == 15
+        n15.set(1500)
+        assert img["k15"].as_int() == 1500
+
+        with pytest.raises(KeyError):
+            _ = img["nonexistent"]
+
+    def test_uol_cycle_returns_none(self):
+        img = WzImage.new("bms")
+        sub = img.add_subproperty("loop")
+        sub.add_typed("a", "uol", "b")
+        sub.add_typed("b", "uol", "a")
+        assert img.resolve_uol("loop/a") is None
+        assert img["loop/a"].resolve_uol() is None
+
+
+# ── Single-IMG partial reads & streaming WzFile ──────────────────────────────
+
+
+class TestPartialImgAndStreamingWzFile:
+    """Tests for parse_img_path_lazy, parse_img_root_keys, detect_image_iv, and WzArchive WzFile."""
+
+    def test_partial_img_reads_bytes_and_file(self, tmp_path):
+        img = WzImage.new("gms")
+        img.add_subproperty("info").add("hp", 777)
+        c = img.add_subproperty("stand").add_canvas("0", bytes([255, 0, 0, 255]), 1, 1)
+        c.add_vector("origin", 18, 26)
+        raw_node = img.add_raw_data("meta", b"abc", raw_type=1)
+        raw_node.add("ver", 9)
+        vid = img.add_video("clip", b"0123", video_type=0)
+        vid.add("fps", 60)
+
+        blob = img.build()
+        img_file = tmp_path / "mob.img"
+        img_file.write_bytes(blob)
+
+        # detect_image_iv
+        assert detect_image_iv(blob) == "gms"
+        assert detect_image_iv(str(img_file)) == "gms"
+        assert detect_image_iv(img_file) == "gms"
+
+        # parse_img_root_keys (bytes & path)
+        assert parse_img_root_keys(blob) == ["info", "stand", "meta", "clip"]
+        assert parse_img_root_keys(str(img_file)) == ["info", "stand", "meta", "clip"]
+        assert WzImage.root_keys(str(img_file)) == ["info", "stand", "meta", "clip"]
+        assert WzImage.root_keys_from_bytes(blob) == ["info", "stand", "meta", "clip"]
+
+        # parse_img_path_lazy descending into SubProperty, Canvas, RawData, and Video
+        for source in (blob, str(img_file), img_file):
+            hp = parse_img_path_lazy(source, "info/hp")
+            assert hp is not None and hp.path == "info/hp" and hp.as_int() == 777
+
+            origin = parse_img_path_lazy(source, "stand/0/origin")
+            assert origin is not None and origin.path == "stand/0/origin"
+            assert origin.as_vec() == (18, 26)
+
+            ver = parse_img_path_lazy(source, "meta/ver")
+            assert ver is not None and ver.as_int() == 9
+
+            fps = parse_img_path_lazy(source, "clip/fps")
+            assert fps is not None and fps.as_int() == 60
+
+            assert parse_img_path_lazy(source, "stand/0/missing") is None
+
+        # WzImage static helpers
+        frame = WzImage.parse_path_lazy(blob, "stand/0")
+        assert frame is not None and frame.path == "stand/0"
+        assert frame["origin"].path == "stand/0/origin"
+        rgba, w, h = frame.decode_canvas()
+        assert (w, h) == (1, 1) and rgba == bytes([255, 0, 0, 255])
+
+        frame_file = WzImage.open_path(str(img_file), "stand/0")
+        assert frame_file is not None and frame_file["origin"].as_vec() == (18, 26)
+
+    def test_wzfile_streaming_methods_and_inplace_save(self, tmp_path):
+        img1 = WzImage.new("gms")
+        img1.add_subproperty("info").add("maxHP", 100)
+        img1.add_subproperty("stand").add_canvas("0", bytes([0, 255, 0, 255]), 1, 1).add_vector("origin", 5, 6)
+        img2 = WzImage.new("gms")
+        img2.add("name", "Blue Snail")
+
+        wz_path = tmp_path / "Mob.wz"
+        img1_bytes = img1.build()
+        WzFile.build_to_file(
+            [("0100100.img", img1_bytes), ("Sub/0100101.img", img2.build())],
+            str(wz_path),
+            version="gms",
+            patch_version=83,
+        )
+
+        wz = WzFile.open(str(wz_path))
+        assert len(wz) == 2
+        assert "0100100.img" in wz and "missing.img" not in wz
+
+        # get_image_bytes matches exact serialized bytes
+        assert wz.get_image_bytes("0100100.img") == img1_bytes
+        with pytest.raises(KeyError):
+            wz.get_image_bytes("missing.img")
+
+        # image_root_keys and parse_image_path work without loading full image
+        assert wz.image_root_keys("0100100.img") == ["info", "stand"]
+        origin = wz.parse_image_path("0100100.img", "stand/0/origin")
+        assert origin is not None and origin.path == "stand/0/origin" and origin.as_vec() == (5, 6)
+
+        # parse_image shares cache with image() and persists edits on in-place save()
+        wz.parse_image("0100100.img")["info/maxHP"].set(9999)
+        wz.save(str(wz_path))
+
+        # Both the reopened handle and the existing handle remain consistent after in-place save
+        assert wz.image("Sub/0100101.img")["name"].as_str() == "Blue Snail"
+        wz2 = WzFile.open(str(wz_path))
+        assert wz2.image("0100100.img")["info/maxHP"].as_int() == 9999
+        assert wz2.image("Sub/0100101.img")["name"].as_str() == "Blue Snail"
+
+
+# ── MsFile (v1 Snow2 & v2 ChaCha20) ──────────────────────────────────────────
+
+
+class TestMsFile:
+    """Tests for MsFile, parse_ms_file, and build_ms_file (v1 Snow2 & v2 ChaCha20)."""
+
+    @pytest.mark.parametrize("ms_version", [1, 2])
+    def test_ms_build_parse_edit_save_roundtrip(self, tmp_path, ms_version):
+        img1 = WzImage.new("bms")
+        img1.add_subproperty("info").add("hp", 150)
+        img1.add_subproperty("stand").add_canvas("0", bytes([10, 20, 30, 255]), 1, 1)
+
+        img2 = WzImage.new("bms")
+        img2.add("title", "Maple")
+
+        entries = [
+            ("Mob/0100100.img", img1.build()),
+            ("UI/Title.img", img2.build(), bytes(range(16))),
+        ]
+
+        # In-memory build_ms_file + parse_ms_file
+        ms_bytes = build_ms_file("Mob_00000.ms", entries, salt="testsalt", version=ms_version)
+        ms_mem = parse_ms_file(ms_bytes, file_name="Mob_00000.ms")
+        assert ms_mem.version() == ms_version
+        assert ms_mem.salt() == "testsalt"
+        assert ms_mem.file_name() == "Mob_00000.ms"
+        assert len(ms_mem) == 2
+        assert "Mob/0100100.img" in ms_mem
+        assert ms_mem.list_images() == ["Mob/0100100.img", "UI/Title.img"]
+        assert ms_mem.image_root_keys("Mob/0100100.img") == ["info", "stand"]
+        assert ms_mem.parse_image_path("Mob/0100100.img", "info/hp").as_int() == 150
+        assert ms_mem.image("UI/Title.img")["title"].as_str() == "Maple"
+
+        meta = ms_mem.entries()
+        assert len(meta) == 2 and meta[1]["entry_key"] == bytes(range(16))
+
+        # File-based build_to_file + open + edit + save to renamed file
+        ms_path = tmp_path / "Mob_00000.ms"
+        written = MsFile.build_to_file(entries, str(ms_path), salt="testsalt", version=ms_version)
+        assert written == ms_path.stat().st_size
+
+        ms_disk = parse_ms_file(ms_path)
+        ms_disk.image("Mob/0100100.img")["info/hp"].set(8888)
+        img3 = WzImage.new("bms")
+        img3.add("added", 42)
+        ms_disk.set_entry_bytes("Extra/New.img", img3.build())
+        assert ms_disk.remove_entry("UI/Title.img") is True
+
+        # Saving under a new filename derives keys from the new basename automatically
+        renamed_path = tmp_path / "Mob_renamed.ms"
+        ms_disk.save(str(renamed_path))
+
+        ms_reopened = MsFile.open(str(renamed_path))
+        assert ms_reopened.version() == ms_version
+        assert ms_reopened.list_images() == ["Mob/0100100.img", "Extra/New.img"]
+        assert ms_reopened.image("Mob/0100100.img")["info/hp"].as_int() == 8888
+        rgba, w, h = ms_reopened.image("Mob/0100100.img")["stand/0"].decode_canvas()
+        assert (w, h) == (1, 1) and rgba == bytes([10, 20, 30, 255])
+        assert ms_reopened.image("Extra/New.img")["added"].as_int() == 42
+
+        # dump_image_raw produces standalone loadable .img bytes
+        dumped = tmp_path / "dumped.img"
+        n = ms_reopened.dump_image_raw("Extra/New.img", str(dumped))
+        assert n == dumped.stat().st_size
+        assert WzImage.open(str(dumped))["added"].as_int() == 42
+
+    def test_ms_validation_errors(self):
+        img_bytes = WzImage.new("bms").build()
+        with pytest.raises(ValueError, match="Unknown MS version"):
+            build_ms_file("a.ms", [("a.img", img_bytes)], version=3)
+        with pytest.raises(ValueError, match="salt"):
+            build_ms_file("a.ms", [("a.img", img_bytes)], salt="")
+        with pytest.raises(ValueError, match="ASCII"):
+            build_ms_file("a.ms", [("a.img", img_bytes)], salt="中文")
+        with pytest.raises(ValueError, match="16 bytes"):
+            build_ms_file("a.ms", [("a.img", img_bytes, b"short")])
+        with pytest.raises(ValueError, match="Duplicate"):
+            build_ms_file("a.ms", [("a.img", img_bytes), ("a.img", img_bytes)])
+        with pytest.raises(ValueError, match="file_name is required"):
+            parse_ms_file(b"not-ms-data")
+
+
+# ── End-to-end wzltool CLI tests ─────────────────────────────────────────────
+
+
+def _run_cli(argv, monkeypatch, capsys):
+    """Run wzlib.cli.main() with given argv and return (exit_code, stdout, stderr)."""
+    import sys
+    from wzlib import cli
+
+    monkeypatch.setattr(sys, "argv", ["wzltool", *argv])
+    try:
+        cli.main()
+        code = 0
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+class TestWzltoolCliEndToEnd:
+    """End-to-end verification of wzltool subcommands across .img, .wz, and .ms."""
+
+    def test_cli_img_add_patch_get_extract_xml(self, tmp_path, monkeypatch, capsys):
+        import json
+        import zlib
+
+        # Create a 2x1 PNG file on disk using wzlib's own to_png (no Pillow write needed)
+        tmp_img = WzImage.new("bms")
+        png_bytes = tmp_img.add_canvas("c", bytes([255, 0, 0, 255, 0, 255, 0, 255]), 2, 1).to_png()
+        sprite_png = tmp_path / "sprite.png"
+        sprite_png.write_bytes(png_bytes)
+
+        # Start with a GMS chunk-encrypted canvas .img on disk
+        bgra = bytes([0, 0, 255, 255, 0, 255, 0, 255])  # 2x1 red, green
+        zl = zlib.compress(bgra)
+        gms_key = _wz_keystream("gms", max(64, len(zl)))
+        chunked = _encrypt_chunked_zlib(zl, gms_key, chunks=2)
+        img_path = tmp_path / "test.img"
+        img_path.write_bytes(_build_raw_canvas_img(2, 1, format_id=2, scale=0, png_data=chunked))
+
+        # info
+        code, out, _ = _run_cli(["--json", "info", str(img_path)], monkeypatch, capsys)
+        assert code == 0
+        info = json.loads(out)
+        assert info["kind"] == "img" and info["root_nodes"] == 1
+
+        # extract GMS chunk-encrypted canvas to PNG
+        extracted_png = tmp_path / "out.png"
+        code, out, _ = _run_cli(
+            ["--json", "extract", str(img_path), "c", "-o", str(extracted_png)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        assert json.loads(out)["format"] == "PNG"
+        rgba, pw, ph = _decode_png_to_rgba(extracted_png.read_bytes())
+        assert (pw, ph) == (2, 1) and rgba[:4] == bytes([255, 0, 0, 255])
+
+        # add SubProperty, Vector, Canvas (from PNG), RawData, Sound via add & patch
+        patched_img = tmp_path / "patched.img"
+        ops = [
+            {"op": "add", "path": "info", "type": "subproperty"},
+            {"op": "add", "path": "info/hp", "value": 4200, "type": "int"},
+            {"op": "add", "path": "info/origin", "value": [12, -8], "type": "vector"},
+            {"op": "add", "path": "info/icon", "value": str(sprite_png), "type": "canvas"},
+            {"op": "add", "path": "info/raw", "value": "deadbeef", "type": "rawdata"},
+            {"op": "set", "path": "info/origin", "value": "30,40"},
+            {"op": "get", "path": "info/origin"},
+        ]
+        code, out, _ = _run_cli(
+            ["--json", "patch", str(img_path), "--ops", json.dumps(ops), "-o", str(patched_img)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        res = json.loads(out)
+        assert res[-1]["type"] == "Vector" and res[-1]["value"] == {"x": 30, "y": 40}
+
+        # add container without value via `wzltool add`
+        code, out, _ = _run_cli(
+            ["--json", "add", str(patched_img), "extra", "-t", "subproperty"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+
+        # get single path (uses open_path) and multiple paths
+        code, out, _ = _run_cli(
+            ["--json", "get", str(patched_img), "info/origin"], monkeypatch, capsys
+        )
+        assert code == 0 and json.loads(out)["value"] == {"x": 30, "y": 40}
+
+        # extract RawData
+        raw_out = tmp_path / "raw.bin"
+        code, out, _ = _run_cli(
+            ["--json", "extract", str(patched_img), "info/raw", "-o", str(raw_out)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and raw_out.read_bytes() == b"\xde\xad\xbe\xef"
+
+        # xml export + xml-import with default --version auto
+        xml_out = tmp_path / "out.xml"
+        code, _, _ = _run_cli(
+            ["xml", str(patched_img), "--mode", "client", "-o", str(xml_out)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        rebuilt_img = tmp_path / "rebuilt.img"
+        code, _, _ = _run_cli(
+            ["xml-import", str(xml_out), "-o", str(rebuilt_img)], monkeypatch, capsys
+        )
+        assert code == 0
+        assert WzImage.open(str(rebuilt_img))["info/hp"].as_int() == 4200
+
+    def test_cli_ms_full_workflow(self, tmp_path, monkeypatch, capsys):
+        """End-to-end wzltool build (.ms v2) -> info -> ls -> get -> set -> export -> rebuild."""
+        import json
+
+        src_dir = tmp_path / "src"
+        (src_dir / "Mob").mkdir(parents=True)
+        (src_dir / "Mob" / "0100100.img.xml").write_text(
+            _make_xml_image("0100100.img", '<int name="maxHP" value="250"/>'),
+            encoding="utf-8",
+        )
+
+        ms_path = tmp_path / "Mob_00000.ms"
+        code, out, _ = _run_cli(
+            ["--json", "build", str(src_dir), "-o", str(ms_path), "--ms-version", "2", "--salt", "mykey"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        built = json.loads(out)
+        assert built["format"] == "ms" and built["ms_version"] == 2 and built["images"] == 1
+
+        # info
+        code, out, _ = _run_cli(["--json", "info", str(ms_path)], monkeypatch, capsys)
+        assert code == 0
+        info = json.loads(out)
+        assert info["kind"] == "ms" and info["ms_version"] == 2 and info["salt"] == "mykey"
+
+        # ls + get
+        code, out, _ = _run_cli(["--json", "ls", str(ms_path), "Mob"], monkeypatch, capsys)
+        assert code == 0 and json.loads(out) == [{"name": "0100100.img", "type": "Image"}]
+
+        code, out, _ = _run_cli(
+            ["--json", "get", str(ms_path), "Mob/0100100.img/maxHP"], monkeypatch, capsys
+        )
+        assert code == 0 and json.loads(out)["value"] == 250
+
+        # set -> save to new .ms
+        ms_mod = tmp_path / "Mob_mod.ms"
+        code, out, _ = _run_cli(
+            ["--json", "set", str(ms_path), "Mob/0100100.img/maxHP", "9999", "-o", str(ms_mod)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        code, out, _ = _run_cli(
+            ["--json", "get", str(ms_mod), "Mob/0100100.img/maxHP"], monkeypatch, capsys
+        )
+        assert code == 0 and json.loads(out)["value"] == 9999
+
+        # export raw .img from .ms
+        exp_dir = tmp_path / "exp_ms"
+        code, out, _ = _run_cli(
+            ["--json", "export", str(ms_mod), "-o", str(exp_dir), "--format", "img"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and json.loads(out)["exported"] == 1
+        assert WzImage.open(str(exp_dir / "Mob" / "0100100.img"))["maxHP"].as_int() == 9999
+
+    def test_cli_wz_full_workflow(self, tmp_path, monkeypatch, capsys):
+        """End-to-end wzltool across info/ls/tree/get/set/add/rm/patch/extract/xml/export/build on .wz."""
+        import json
+
+        # Build a .wz with Canvas, Sound, Vector, and scalars
+        mob_img = WzImage.new("gms")
+        info = mob_img.add_subproperty("info")
+        info.add("maxHP", 100)
+        info.add("level", 3)
+        c = mob_img.add_subproperty("stand").add_canvas("0", bytes([10, 20, 30, 255]), 1, 1)
+        c.add_vector("origin", 4, 8)
+        mob_img.add_sound("die", b"MP3DATA1234", duration_ms=500)
+
+        wz_path = tmp_path / "Mob.wz"
+        WzFile.build_to_file(
+            [("Mob/0100100.img", mob_img.build())],
+            str(wz_path),
+            version="gms",
+            patch_version=83,
+        )
+
+        # info / ls / tree
+        code, out, _ = _run_cli(["--json", "info", str(wz_path)], monkeypatch, capsys)
+        assert code == 0 and json.loads(out)["image_count"] == 1
+
+        code, out, _ = _run_cli(["--json", "ls", str(wz_path), "Mob"], monkeypatch, capsys)
+        assert code == 0 and json.loads(out) == [{"name": "0100100.img", "type": "Image"}]
+
+        code, out, _ = _run_cli(
+            ["--json", "tree", str(wz_path), "Mob/0100100.img/info", "--depth", "1"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and json.loads(out)["children"]["maxHP"]["value"] == 100
+
+        # get single (uses parse_image_path) and multiple
+        code, out, _ = _run_cli(
+            ["--json", "get", str(wz_path), "Mob/0100100.img/stand/0/origin"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and json.loads(out)["value"] == {"x": 4, "y": 8}
+
+        code, out, _ = _run_cli(
+            ["--json", "get", str(wz_path), "Mob/0100100.img/info/maxHP", "Mob/0100100.img/info/level"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and [r["value"] for r in json.loads(out)] == [100, 3]
+
+        # extract Canvas (PNG) & Sound
+        png_out = tmp_path / "frame0.png"
+        code, out, _ = _run_cli(
+            ["--json", "extract", str(wz_path), "Mob/0100100.img/stand/0", "-o", str(png_out)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        rgba, pw, ph = _decode_png_to_rgba(png_out.read_bytes())
+        assert (pw, ph) == (1, 1) and rgba == bytes([10, 20, 30, 255])
+
+        mp3_out = tmp_path / "die.mp3"
+        code, out, _ = _run_cli(
+            ["--json", "extract", str(wz_path), "Mob/0100100.img/die", "-o", str(mp3_out)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and mp3_out.read_bytes() == b"MP3DATA1234"
+
+        # set + add + rm + xml + export + build
+        wz_mod = tmp_path / "Mob_mod.wz"
+        code, _, _ = _run_cli(
+            ["set", str(wz_path), "Mob/0100100.img/info/maxHP", "777", "-o", str(wz_mod)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        code, _, _ = _run_cli(
+            ["add", str(wz_mod), "Mob/0100100.img/info/tag", "boss", "-t", "string"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        code, _, _ = _run_cli(
+            ["rm", str(wz_mod), "Mob/0100100.img/info/level"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+
+        wz_check = WzFile.open(str(wz_mod))
+        assert wz_check.image("Mob/0100100.img")["info/maxHP"].as_int() == 777
+        assert wz_check.image("Mob/0100100.img")["info/tag"].as_str() == "boss"
+        assert wz_check.image("Mob/0100100.img").get("info/level") is None
+
+        # export (xml) + build back to .wz
+        dump_dir = tmp_path / "dump_wz"
+        code, out, _ = _run_cli(
+            ["--json", "export", str(wz_mod), "-o", str(dump_dir), "--format", "xml", "--mode", "client"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and json.loads(out)["exported"] == 1
+
+        wz_rebuilt = tmp_path / "Mob_rebuilt.wz"
+        code, out, _ = _run_cli(
+            ["--json", "build", str(dump_dir), "-o", str(wz_rebuilt), "-e", "gms", "--patch-version", "83"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and json.loads(out)["images"] == 1
+        assert WzFile.open(str(wz_rebuilt)).image("Mob/0100100.img")["info/maxHP"].as_int() == 777
+
+    def test_cli_png_extract_and_set_without_pillow(self, tmp_path, monkeypatch, capsys):
+        """Canvas PNG extract, add, and set use built-in Rust PNG codec with no Pillow dependency."""
+        import json
+        import sys
+
+        img = WzImage.new("bms")
+        img.add_canvas("c", bytes([12, 34, 56, 255]), 1, 1)
+        img_path = tmp_path / "nopil.img"
+        img.save(str(img_path))
+
+        new_png = WzImage.new("bms").add_canvas("n", bytes([99, 88, 77, 255]), 1, 1).to_png()
+        new_png_path = tmp_path / "new.png"
+        new_png_path.write_bytes(new_png)
+
+        # Block Pillow imports completely
+        monkeypatch.setitem(sys.modules, "PIL", None)
+        monkeypatch.setitem(sys.modules, "PIL.Image", None)
+
+        out_png = tmp_path / "out.png"
+        code, out, _ = _run_cli(
+            ["--json", "extract", str(img_path), "c", "-o", str(out_png)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and json.loads(out)["format"] == "PNG"
+        assert out_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+        code, _, _ = _run_cli(
+            ["set", str(img_path), "c", str(new_png_path)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        rgba, w, h = WzImage.open(str(img_path))["c"].decode_canvas()
+        assert (w, h) == (1, 1) and rgba == bytes([99, 88, 77, 255])
+
+        code, _, _ = _run_cli(
+            ["add", str(img_path), "c2", str(new_png_path), "-t", "canvas"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        rgba2, w2, h2 = WzImage.open(str(img_path))["c2"].decode_canvas()
+        assert (w2, h2) == (1, 1) and rgba2 == bytes([99, 88, 77, 255])
+
+    def test_cli_lua_img_info_and_extract(self, tmp_path, monkeypatch, capsys):
+        """0x01 Lua standalone .img falls back cleanly in info/get/extract."""
+        import json
+
+        lua_img = WzImage.new("bms")
+        lua_img.add("Script", b"return 42")
+        lua_path = tmp_path / "script.img"
+        lua_img.save(str(lua_path))
+
+        code, out, _ = _run_cli(["--json", "info", str(lua_path)], monkeypatch, capsys)
+        assert code == 0 and json.loads(out)["root_nodes"] == 1
+
+        out_lua = tmp_path / "script.lua"
+        code, out, _ = _run_cli(
+            ["--json", "extract", str(lua_path), "Script", "-o", str(out_lua)],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and out_lua.read_bytes() == b"return 42"
