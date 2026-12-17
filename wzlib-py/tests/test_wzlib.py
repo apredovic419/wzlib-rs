@@ -1405,6 +1405,9 @@ class TestTreeBuildersAndContainerProtocol:
 
         # Grab a handle with index_hint=[15], then remove earlier siblings so index shifts.
         n15 = img["k15"]
+        assert bool(n15) is True  # leaf nodes remain truthy even though len(n15) == 0
+        assert len(n15) == 0
+        assert bool(WzImage.new("bms")) is True
         assert n15.as_int() == 15
         for i in range(10):
             assert img.remove(f"k{i}") is True

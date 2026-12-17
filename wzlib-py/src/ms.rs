@@ -485,6 +485,10 @@ impl PyMsFile {
         std::fs::write(path, &bytes).map_err(|e| PyIOError::new_err(e.to_string()))
     }
 
+    fn __bool__(&self) -> bool {
+        true
+    }
+
     fn __len__(&self) -> PyResult<usize> {
         Ok(self.inner.lock().map_err(|_| lock_err())?.entry_order.len())
     }

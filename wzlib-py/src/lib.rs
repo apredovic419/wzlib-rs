@@ -1100,6 +1100,10 @@ impl WzNode {
         self.full_path()
     }
 
+    fn __bool__(&self) -> bool {
+        true
+    }
+
     fn __len__(&self) -> PyResult<usize> {
         let root = self.root.read().map_err(|_| lock_err())?;
         let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
@@ -1559,6 +1563,10 @@ impl WzImage {
         Ok(out)
     }
 
+    fn __bool__(&self) -> bool {
+        true
+    }
+
     fn __len__(&self) -> PyResult<usize> {
         Ok(self.props.read().map_err(|_| lock_err())?.len())
     }
@@ -1849,6 +1857,10 @@ impl PyWzFile {
             .archive
             .file()
             .is_64bit)
+    }
+
+    fn __bool__(&self) -> bool {
+        true
     }
 
     fn __len__(&self) -> PyResult<usize> {
