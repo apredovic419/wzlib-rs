@@ -79,7 +79,9 @@ wzltool rm <file> <path> [-o output]
 ```
 
 - `-o` / `--output`: write to a different file (default: overwrite input)
-- `-t` / `--type`: force a WZ type — `null`, `short`, `int`, `long`, `float`, `double`, `string`, `uol`, `lua`, `vector`, `subproperty`, `convex`, `canvas`, `sound`, `rawdata`, `video`
+- `-t` / `--type`:
+  - On `add`: sets the new node's WZ type — `null`, `short`, `int`, `long`, `float`, `double`, `string`, `uol`, `lua`, `vector`, `subproperty`, `convex`, `canvas`, `sound`, `rawdata`, `video`
+  - On `set`: only controls how the CLI literal `<value>` is parsed (e.g. `-t string` keeps `"123"` as text); the existing node's WZ type is preserved (e.g. `Short` stays `Short`, `Double` stays `Double`, `UOL` stays `UOL`). To replace a node with a different WZ type, use `add -t <type>`
 - Without `-t`, values are auto-detected: integers → Int, decimals → Float, otherwise → String
 - For large integers (> i32), use `-t long`
 - **Container nodes**: omit `<value>` (or pass JSON) to create empty containers:
@@ -89,8 +91,9 @@ wzltool rm <file> <path> [-o output]
   wzltool add data.img "stand/0/origin" "16,32" -t vector -o data_mod.img
   ```
 - **Vector nodes**: pass `"x,y"`, `"[x, y]"`, or `'{"x": 10, "y": 20}'` for `add -t vector` or `set`.
+- **Convex nodes**: only accept `Vector` children.
 - **Canvas nodes**: pass a PNG file path (handled natively in Rust — no Pillow required) or another image format (requires Pillow). Encodes as BGRA8888. Omitting `<value>` on `add -t canvas` creates a 1×1 transparent placeholder canvas.
-- **Binary nodes** (`lua`, `sound`, `rawdata`, `video`): pass a file path or hex string (optional for `sound`/`rawdata`/`video`).
+- **Binary nodes** (`lua`, `sound`, `rawdata`, `video`): pass a file path or hex string (optional for `sound`/`rawdata`/`video`). Note: WZ format requires a `Lua` property to be the **sole root property** of an image (it cannot live inside a container node or alongside other root properties).
 
 ```bash
 wzltool set Mob.wz "0100100.img/stand/0" new_sprite.png -o Mob_modified.wz
@@ -343,8 +346,8 @@ wzltool extract Sound.wz "BgmGL.img/Amoria" -o amoria.mp3
 
 - Always use `--json` when you need to parse the output programmatically
 - Use `-o` to write to a new file when the user hasn't explicitly asked to overwrite
-- Large `.wz` archives use streaming seek-based reads (`WzArchive`) without loading the entire file into memory; `info`, `ls`, single-path `get`, and `extract` only read the directory table and target image/path
-- For `.wz` archives, `save` copies unmodified images verbatim without re-parsing or re-serializing them (only modified images are re-serialized)
+- Large `.wz` archives use streaming seek-based reads (`WzArchive`) for read-only commands without loading the entire file into memory; `info`, `ls`, single-path `get`, and `extract` only read the directory table and target image/path
+- For `.wz` archives, `save` copies unloaded (or evicted) images verbatim without re-parsing them and re-serializes any images currently loaded in cache; saving assembles the output archive in memory (~2–3× archive peak memory)
 - Canvas extraction to `.png` and `set`/`add -t canvas` from `.png` use the built-in Rust PNG codec (no Pillow required) and automatically decode GMS/MSEA chunk-encrypted canvases, scaled (`format2`) canvases, and cached `/_Canvas/` `_outlink` shards. Pillow is only needed for non-PNG image formats
 - `.ms` archives derive encryption keys from the filename (basename); renaming a `.ms` file prevents decryption unless re-saved under the new name (`save` and `build` automatically use the output filename)
 - The default encryption version is `auto` — it probes gms/ems/bms and picks the best fit; pass `-V <version>` only if auto-detection produces wrong results

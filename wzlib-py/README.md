@@ -29,7 +29,7 @@ print(wz.list_images())                # ['0100100.img', 'Mob/8800000.img', ...]
 hp_node = wz.parse_image_path("0100100.img", "info/maxHP")
 print(hp_node.as_int())
 
-# Load, edit, and save (unmodified images are copied verbatim)
+# Load, edit, and save (unloaded images are copied verbatim; loaded images are re-serialized)
 img = wz.image("0100100.img")
 img["info/maxHP"].set(9999)
 wz.save("Mob_patched.wz")
@@ -113,7 +113,7 @@ All 16 WZ property types can be read, constructed, and serialized:
 | Sound | `extract_sound()`, `sound_duration/header()` | `add_sound(name, data, duration_ms)` |
 | RawData | `extract_raw_data()`, `raw_data_type()` | `add_raw_data(name, data, raw_type=1)` |
 | Video | `extract_video()`, `video_type()` | `add_video(name, data, video_type=0)` |
-| Lua | `extract_raw_data()` | `add(name, b"...")` / `add_typed(name, "lua", b"...")` |
+| Lua | `extract_raw_data()` | `add(name, b"...")` / `add_typed(name, "lua", b"...")` (sole root property of an image only) |
 
 ## Type Stubs
 
