@@ -2,8 +2,19 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
-use wzlib_rs::wz::properties::{BlobData, WzProperty};
+use wzlib_rs::wz::mcv::parse_mcv_header;
+use wzlib_rs::wz::properties::{
+    BlobData, CanvasProperty, RawDataProperty, SoundProperty, VideoProperty, WzProperty,
+};
+use wzlib_rs::wz::types::WzPngFormat;
+
+use crate::canvas::{encode_canvas_bytes, png_bytes_to_rgba};
+
+// 51-byte null-formattype media header: matches `image::SOUND_HEADER_LEN` so raw MP3/WAV/OGG
+// audio payloads roundtrip through `parse_sound_property` without needing a WAVEFORMATEX struct.
+pub const DEFAULT_SOUND_HEADER_LEN: usize = 51;
 
 // ── Type metadata & path lookup ──────────────────────────────────────
 
@@ -107,6 +118,69 @@ fn find_child_hinted_mut<'a>(
         }
     }
     children.iter_mut().find(|(n, _)| n == name).map(|(_, p)| p)
+}
+
+pub fn upsert_child(
+    children: &mut Vec<(String, WzProperty)>,
+    name: &str,
+    prop: WzProperty,
+) -> usize {
+    if let Some(idx) = children.iter().position(|(n, _)| n == name) {
+        children[idx].1 = prop;
+        idx
+    } else {
+        children.push((name.to_string(), prop));
+        children.len() - 1
+    }
+}
+
+/// Insert or replace `prop` at `parts` under `children`, returning the index path along `parts`.
+pub fn set_property_at_path(
+    children: &mut Vec<(String, WzProperty)>,
+    parts: &[&str],
+    prop: WzProperty,
+    create_parents: bool,
+) -> PyResult<Vec<usize>> {
+    let (&leaf, parents) = parts
+        .split_last()
+        .ok_or_else(|| PyValueError::new_err("Property path must not be empty"))?;
+
+    let mut cur = children;
+    let mut hints = Vec::with_capacity(parts.len());
+
+    for (i, &seg) in parents.iter().enumerate() {
+        let idx = match cur.iter().position(|(n, _)| n == seg) {
+            Some(idx) => idx,
+            None if create_parents => {
+                cur.push((
+                    seg.to_string(),
+                    WzProperty::SubProperty {
+                        properties: Vec::new(),
+                    },
+                ));
+                cur.len() - 1
+            }
+            None => {
+                return Err(PyValueError::new_err(format!(
+                    "Parent path '{}' not found",
+                    parents[..=i].join("/")
+                )));
+            }
+        };
+        hints.push(idx);
+        let type_name = prop_type_name(&cur[idx].1);
+        cur = cur[idx].1.children_mut().ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "'{}' is a leaf node ({}), cannot add children",
+                parents[..=i].join("/"),
+                type_name
+            ))
+        })?;
+    }
+
+    let leaf_idx = upsert_child(cur, leaf, prop);
+    hints.push(leaf_idx);
+    Ok(hints)
 }
 
 // ── JSON / tree-string serialization ─────────────────────────────────
@@ -417,9 +491,103 @@ pub fn prop_to_tree(
     }
 }
 
-// ── Python value → WzProperty conversions ────────────────────────────
+// ── Property builders & Python conversions ───────────────────────────
+
+pub fn make_canvas_property(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format_id: u32,
+) -> PyResult<WzProperty> {
+    let format = WzPngFormat::from_combined(format_id);
+    let compressed = encode_canvas_bytes(rgba, width, height, format)?;
+    Ok(WzProperty::Canvas(Box::new(CanvasProperty {
+        width: width as i32,
+        height: height as i32,
+        format,
+        scale: 0,
+        properties: Vec::new(),
+        png_data: BlobData::Loaded(compressed),
+    })))
+}
+
+pub fn make_canvas_from_png(png_bytes: &[u8], format_id: u32) -> PyResult<WzProperty> {
+    let (w, h, rgba) = png_bytes_to_rgba(png_bytes)?;
+    make_canvas_property(&rgba, w, h, format_id)
+}
+
+pub fn make_sound_property(data: Vec<u8>, duration_ms: i32, header: Option<Vec<u8>>) -> WzProperty {
+    let header = header.unwrap_or_else(|| vec![0u8; DEFAULT_SOUND_HEADER_LEN]);
+    WzProperty::Sound(Box::new(SoundProperty {
+        duration_ms,
+        data: BlobData::Loaded(data),
+        header,
+    }))
+}
+
+pub fn make_raw_data_property(data: Vec<u8>, raw_type: u8) -> WzProperty {
+    WzProperty::RawData(Box::new(RawDataProperty {
+        raw_type,
+        properties: Vec::new(),
+        data: BlobData::Loaded(data),
+    }))
+}
+
+pub fn make_video_property(data: Vec<u8>, video_type: u8) -> WzProperty {
+    let mcv_header = if data.len() >= 36 {
+        parse_mcv_header(&data[..36]).ok()
+    } else {
+        None
+    };
+    let data_length = data.len() as u32;
+    WzProperty::Video(Box::new(VideoProperty {
+        video_type,
+        properties: Vec::new(),
+        data_offset: 0,
+        data_length,
+        mcv_header,
+        video_data: Some(BlobData::Loaded(data)),
+    }))
+}
+
+pub fn extract_vector_xy(value: &Bound<'_, PyAny>) -> PyResult<(i32, i32)> {
+    if let Ok((x, y)) = value.extract::<(i32, i32)>() {
+        return Ok((x, y));
+    }
+    if let Ok(dict) = value.cast::<PyDict>() {
+        let x: i32 = dict
+            .get_item("x")?
+            .ok_or_else(|| PyValueError::new_err("Vector dict missing 'x'"))?
+            .extract()?;
+        let y: i32 = dict
+            .get_item("y")?
+            .ok_or_else(|| PyValueError::new_err("Vector dict missing 'y'"))?
+            .extract()?;
+        return Ok((x, y));
+    }
+    if let Ok(s) = value.extract::<String>() {
+        let trimmed = s.trim().trim_start_matches('(').trim_end_matches(')');
+        if let Some((xs, ys)) = trimmed.split_once(',') {
+            let x = xs
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| PyValueError::new_err(format!("Invalid vector x: '{}'", xs)))?;
+            let y = ys
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| PyValueError::new_err(format!("Invalid vector y: '{}'", ys)))?;
+            return Ok((x, y));
+        }
+    }
+    Err(PyValueError::new_err(
+        "'vector' requires a (x, y) tuple/list, {'x': x, 'y': y} dict, or 'x,y' string",
+    ))
+}
 
 pub fn py_value_to_property(value: &Bound<'_, PyAny>) -> PyResult<WzProperty> {
+    if value.is_none() {
+        return Ok(WzProperty::Null);
+    }
     if let Ok(v) = value.extract::<i64>() {
         let i = i32::try_from(v).map_err(|_| {
             PyValueError::new_err(format!(
@@ -434,20 +602,33 @@ pub fn py_value_to_property(value: &Bound<'_, PyAny>) -> PyResult<WzProperty> {
         Ok(WzProperty::String(v))
     } else if let Ok(v) = value.extract::<Vec<u8>>() {
         Ok(WzProperty::Lua(Box::new(BlobData::Loaded(v))))
+    } else if let Ok(dict) = value.cast::<PyDict>() {
+        let mut properties = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let key: String = k.extract()?;
+            properties.push((key, py_value_to_property(&v)?));
+        }
+        Ok(WzProperty::SubProperty { properties })
     } else {
         Err(PyValueError::new_err(
-            "value must be int, float, str, or bytes",
+            "value must be None, int, float, str, bytes, or dict",
         ))
     }
 }
 
 pub fn py_value_to_typed_property(
     type_hint: &str,
-    value: &Bound<'_, PyAny>,
+    value: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<WzProperty> {
+    let val = value.filter(|v| !v.is_none());
+    let req = |hint: &str| -> PyResult<&Bound<'_, PyAny>> {
+        val.ok_or_else(|| PyValueError::new_err(format!("'{}' requires a non-None value", hint)))
+    };
+
     match type_hint.to_lowercase().as_str() {
+        "null" => Ok(WzProperty::Null),
         "short" => {
-            let v = value
+            let v = req("short")?
                 .extract::<i64>()
                 .map_err(|_| PyValueError::new_err("'short' requires an int value"))?;
             let s = i16::try_from(v).map_err(|_| {
@@ -459,7 +640,7 @@ pub fn py_value_to_typed_property(
             Ok(WzProperty::Short(s))
         }
         "int" => {
-            let v = value
+            let v = req("int")?
                 .extract::<i64>()
                 .map_err(|_| PyValueError::new_err("'int' requires an int value"))?;
             let i = i32::try_from(v).map_err(|_| {
@@ -471,43 +652,200 @@ pub fn py_value_to_typed_property(
             Ok(WzProperty::Int(i))
         }
         "long" => {
-            let v = value
+            let v = req("long")?
                 .extract::<i64>()
                 .map_err(|_| PyValueError::new_err("'long' requires an int value"))?;
             Ok(WzProperty::Long(v))
         }
         "float" => {
-            let v = value
+            let v = req("float")?
                 .extract::<f64>()
                 .map_err(|_| PyValueError::new_err("'float' requires a float value"))?;
             Ok(WzProperty::Float(v as f32))
         }
         "double" => {
-            let v = value
+            let v = req("double")?
                 .extract::<f64>()
                 .map_err(|_| PyValueError::new_err("'double' requires a float value"))?;
             Ok(WzProperty::Double(v))
         }
         "string" | "str" => {
-            let v = value
+            let v = req("string")?
                 .extract::<String>()
                 .map_err(|_| PyValueError::new_err("'string' requires a str value"))?;
             Ok(WzProperty::String(v))
         }
         "uol" => {
-            let v = value
+            let v = req("uol")?
                 .extract::<String>()
                 .map_err(|_| PyValueError::new_err("'uol' requires a str value"))?;
             Ok(WzProperty::Uol(v))
         }
         "lua" | "bytes" => {
-            let v = value
+            let v = req("lua")?
                 .extract::<Vec<u8>>()
                 .map_err(|_| PyValueError::new_err("'lua' requires a bytes value"))?;
             Ok(WzProperty::Lua(Box::new(BlobData::Loaded(v))))
         }
+        "vector" | "vec" => {
+            let (x, y) = extract_vector_xy(req("vector")?)?;
+            Ok(WzProperty::Vector { x, y })
+        }
+        "subproperty" | "sub" | "imgdir" => match val {
+            None => Ok(WzProperty::SubProperty {
+                properties: Vec::new(),
+            }),
+            Some(v) => {
+                let dict = v.cast::<PyDict>().map_err(|_| {
+                    PyValueError::new_err(
+                        "'subproperty' accepts None or a dict of child properties",
+                    )
+                })?;
+                let mut properties = Vec::with_capacity(dict.len());
+                for (k, child) in dict.iter() {
+                    let key: String = k.extract()?;
+                    properties.push((key, py_value_to_property(&child)?));
+                }
+                Ok(WzProperty::SubProperty { properties })
+            }
+        },
+        "convex" => {
+            let mut points = Vec::new();
+            if let Some(v) = val {
+                for (i, item) in v.try_iter()?.enumerate() {
+                    let (x, y) = extract_vector_xy(&item?)?;
+                    points.push((i.to_string(), WzProperty::Vector { x, y }));
+                }
+            }
+            Ok(WzProperty::Convex { points })
+        }
+        "canvas" => match val {
+            None => make_canvas_property(&[0, 0, 0, 0], 1, 1, 2),
+            Some(v) => {
+                if let Ok(png_bytes) = v.extract::<Vec<u8>>() {
+                    return make_canvas_from_png(&png_bytes, 2);
+                }
+                if let Ok((rgba, w, h, fmt)) = v.extract::<(Vec<u8>, u32, u32, u32)>() {
+                    return make_canvas_property(&rgba, w, h, fmt);
+                }
+                if let Ok((rgba, w, h)) = v.extract::<(Vec<u8>, u32, u32)>() {
+                    return make_canvas_property(&rgba, w, h, 2);
+                }
+                if let Ok(dict) = v.cast::<PyDict>() {
+                    let fmt: u32 = match dict.get_item("format")? {
+                        Some(f) if !f.is_none() => f.extract()?,
+                        _ => 2,
+                    };
+                    if let Some(png) = dict.get_item("png")? {
+                        let png_bytes: Vec<u8> = png.extract()?;
+                        return make_canvas_from_png(&png_bytes, fmt);
+                    }
+                    let rgba: Vec<u8> = dict
+                        .get_item("rgba")?
+                        .ok_or_else(|| {
+                            PyValueError::new_err("Canvas dict requires 'rgba' or 'png'")
+                        })?
+                        .extract()?;
+                    let w: u32 = dict
+                        .get_item("width")?
+                        .ok_or_else(|| PyValueError::new_err("Canvas dict missing 'width'"))?
+                        .extract()?;
+                    let h: u32 = dict
+                        .get_item("height")?
+                        .ok_or_else(|| PyValueError::new_err("Canvas dict missing 'height'"))?
+                        .extract()?;
+                    return make_canvas_property(&rgba, w, h, fmt);
+                }
+                Err(PyValueError::new_err(
+                    "'canvas' requires None, PNG bytes, (rgba, w, h[, format]), or dict",
+                ))
+            }
+        },
+        "sound" => match val {
+            None => Ok(make_sound_property(Vec::new(), 0, None)),
+            Some(v) => {
+                if let Ok(data) = v.extract::<Vec<u8>>() {
+                    return Ok(make_sound_property(data, 0, None));
+                }
+                if let Ok((data, duration_ms, header)) = v.extract::<(Vec<u8>, i32, Vec<u8>)>() {
+                    return Ok(make_sound_property(data, duration_ms, Some(header)));
+                }
+                if let Ok((data, duration_ms)) = v.extract::<(Vec<u8>, i32)>() {
+                    return Ok(make_sound_property(data, duration_ms, None));
+                }
+                if let Ok(dict) = v.cast::<PyDict>() {
+                    let data: Vec<u8> = match dict.get_item("data")? {
+                        Some(d) if !d.is_none() => d.extract()?,
+                        _ => Vec::new(),
+                    };
+                    let duration_ms: i32 = match dict.get_item("duration_ms")? {
+                        Some(d) if !d.is_none() => d.extract()?,
+                        _ => 0,
+                    };
+                    let header: Option<Vec<u8>> = match dict.get_item("header")? {
+                        Some(h) if !h.is_none() => Some(h.extract()?),
+                        _ => None,
+                    };
+                    return Ok(make_sound_property(data, duration_ms, header));
+                }
+                Err(PyValueError::new_err(
+                    "'sound' requires None, bytes, (bytes, duration_ms[, header]), or dict",
+                ))
+            }
+        },
+        "rawdata" | "raw" => match val {
+            None => Ok(make_raw_data_property(Vec::new(), 1)),
+            Some(v) => {
+                if let Ok(data) = v.extract::<Vec<u8>>() {
+                    return Ok(make_raw_data_property(data, 1));
+                }
+                if let Ok((data, raw_type)) = v.extract::<(Vec<u8>, u8)>() {
+                    return Ok(make_raw_data_property(data, raw_type));
+                }
+                if let Ok(dict) = v.cast::<PyDict>() {
+                    let data: Vec<u8> = match dict.get_item("data")? {
+                        Some(d) if !d.is_none() => d.extract()?,
+                        _ => Vec::new(),
+                    };
+                    let raw_type: u8 = match dict.get_item("raw_type")? {
+                        Some(t) if !t.is_none() => t.extract()?,
+                        _ => 1,
+                    };
+                    return Ok(make_raw_data_property(data, raw_type));
+                }
+                Err(PyValueError::new_err(
+                    "'rawdata' requires None, bytes, (bytes, raw_type), or dict",
+                ))
+            }
+        },
+        "video" => match val {
+            None => Ok(make_video_property(Vec::new(), 0)),
+            Some(v) => {
+                if let Ok(data) = v.extract::<Vec<u8>>() {
+                    return Ok(make_video_property(data, 0));
+                }
+                if let Ok((data, video_type)) = v.extract::<(Vec<u8>, u8)>() {
+                    return Ok(make_video_property(data, video_type));
+                }
+                if let Ok(dict) = v.cast::<PyDict>() {
+                    let data: Vec<u8> = match dict.get_item("data")? {
+                        Some(d) if !d.is_none() => d.extract()?,
+                        _ => Vec::new(),
+                    };
+                    let video_type: u8 = match dict.get_item("video_type")? {
+                        Some(t) if !t.is_none() => t.extract()?,
+                        _ => 0,
+                    };
+                    return Ok(make_video_property(data, video_type));
+                }
+                Err(PyValueError::new_err(
+                    "'video' requires None, bytes, (bytes, video_type), or dict",
+                ))
+            }
+        },
         other => Err(PyValueError::new_err(format!(
-            "Unknown type hint '{}'. Use: short, int, long, float, double, string, uol, lua",
+            "Unknown type hint '{}'. Use: null, short, int, long, float, double, string, uol, \
+             lua, vector, subproperty, convex, canvas, sound, rawdata, video",
             other
         ))),
     }

@@ -1,6 +1,7 @@
 //! Python bindings for wzlib-rs via PyO3.
 
 mod canvas;
+mod ms;
 mod props;
 
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyByteArray, PyBytes, PyList};
 
 use wzlib_rs::crypto::{WZ_BMSCLASSIC_IV, WZ_GMSIV, WZ_MSEAIV};
 use wzlib_rs::wz::directory::{compute_image_checksum, WzDirectoryEntry, WzImageEntry};
@@ -21,17 +22,21 @@ use wzlib_rs::wz::list_file::parse_list_file;
 use wzlib_rs::wz::properties::{BlobData, WzProperty};
 use wzlib_rs::wz::types::{WzDirectoryType, WzMapleVersion, WzPngFormat};
 use wzlib_rs::{
-    detect_image_iv, parse_img_lazy, parse_wz_image_root_keys, resolve_uol_with_path,
-    save_hotfix_data_wz, WzArchive, WzBinaryReader, WzFile, WzHeader,
+    detect_image_iv as rs_detect_image_iv, parse_img_lazy,
+    parse_img_path_lazy as rs_parse_img_path_lazy, parse_img_root_keys as rs_parse_img_root_keys,
+    parse_wz_image_path, parse_wz_image_root_keys, resolve_uol_with_path, save_hotfix_data_wz,
+    WzArchive, WzBinaryReader, WzFile, WzHeader,
 };
 
 use crate::canvas::{
     decode_canvas_property, encode_canvas_bytes, png_bytes_to_rgba, rgba_to_png_bytes,
 };
+use crate::ms::{build_ms_file, parse_ms_file, PyMsFile};
 use crate::props::{
-    get_prop_hinted, get_prop_hinted_mut, json_string, path_parts, prop_to_json, prop_to_json_b64,
-    prop_to_tree, prop_type_name, py_value_to_property, py_value_to_typed_property,
-    resolve_path_with_hints,
+    extract_vector_xy, get_prop_hinted, get_prop_hinted_mut, json_string, make_canvas_from_png,
+    make_canvas_property, make_raw_data_property, make_sound_property, make_video_property,
+    path_parts, prop_to_json, prop_to_json_b64, prop_to_tree, prop_type_name, py_value_to_property,
+    py_value_to_typed_property, resolve_path_with_hints, set_property_at_path, upsert_child,
 };
 
 // ── Version & IV helpers ─────────────────────────────────────────────
@@ -163,18 +168,18 @@ fn detect_version_from_path(path: &str) -> PyResult<&'static str> {
             Ok(name)
         }
         WzFileType::HotfixDataWz => {
-            if let Ok(iv) = detect_image_iv(prefix, None) {
+            if let Ok(iv) = rs_detect_image_iv(prefix, None) {
                 return Ok(iv_to_version_name(iv));
             }
             let raw = std::fs::read(path).map_err(|e| PyIOError::new_err(e.to_string()))?;
-            let iv =
-                detect_image_iv(&raw, None).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            let iv = rs_detect_image_iv(&raw, None)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(iv_to_version_name(iv))
         }
         WzFileType::ListFile => {
             if !prefix.is_empty() && (prefix[0] == 0x1B || prefix[0] == 0x01) {
                 let raw = std::fs::read(path).map_err(|e| PyIOError::new_err(e.to_string()))?;
-                if let Ok(iv) = detect_image_iv(&raw, None) {
+                if let Ok(iv) = rs_detect_image_iv(&raw, None) {
                     return Ok(iv_to_version_name(iv));
                 }
             }
@@ -230,6 +235,55 @@ fn map_archive_err(err: WzError) -> PyErr {
         WzError::Io(e) => PyIOError::new_err(e.to_string()),
         other => PyRuntimeError::new_err(other.to_string()),
     }
+}
+
+fn read_img_root_keys_from_file(path: &Path, version: &str) -> PyResult<Vec<String>> {
+    let iv = version_to_iv_hint(version)?.unwrap_or(WZ_GMSIV);
+    let file = File::open(path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = WzBinaryReader::new(BufReader::new(file), iv, WzHeader::dummy(len), 0);
+    parse_wz_image_root_keys(&mut reader).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+fn read_img_path_from_file(
+    path: &Path,
+    prop_path: &str,
+    version: &str,
+) -> PyResult<Option<WzNode>> {
+    let parts = path_parts(prop_path);
+    if parts.is_empty() {
+        return Err(PyValueError::new_err("prop_path must not be empty"));
+    }
+    let iv = version_to_iv_hint(version)?.unwrap_or(WZ_GMSIV);
+    let file = File::open(path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = WzBinaryReader::new(BufReader::new(file), iv, WzHeader::dummy(len), 0);
+    let prop_opt = parse_wz_image_path(&mut reader, &parts)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let detected_iv = reader.wz_key.iv();
+    Ok(prop_opt.map(|prop| {
+        WzNode::from_partial_prop(
+            &parts,
+            prop,
+            detected_iv,
+            Some(Arc::new(path.to_path_buf())),
+        )
+    }))
+}
+
+fn read_img_path_from_bytes(
+    data: Vec<u8>,
+    prop_path: &str,
+    version: &str,
+) -> PyResult<Option<WzNode>> {
+    let parts = path_parts(prop_path);
+    if parts.is_empty() {
+        return Err(PyValueError::new_err("prop_path must not be empty"));
+    }
+    let iv_hint = version_to_iv_hint(version)?;
+    let (prop_opt, detected_iv) = rs_parse_img_path_lazy(Arc::from(data), &parts, iv_hint)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(prop_opt.map(|prop| WzNode::from_partial_prop(&parts, prop, detected_iv, None)))
 }
 
 // ── Build-from-scratch helpers ───────────────────────────────────────
@@ -362,6 +416,37 @@ impl WzNode {
         }
     }
 
+    fn child_handle(&self, name: &str, idx: usize) -> WzNode {
+        let mut new_path = self.path.clone();
+        new_path.push(name.to_string());
+        let mut new_hint = self.index_hint.clone();
+        new_hint.push(idx);
+        WzNode {
+            root: Arc::clone(&self.root),
+            path: new_path,
+            index_hint: new_hint,
+            path_prefix: self.path_prefix.clone(),
+            iv: self.iv,
+            file_path: self.file_path.clone(),
+        }
+    }
+
+    fn insert_child_prop(&self, name: &str, prop: WzProperty) -> PyResult<WzNode> {
+        let mut root = self.root.write().map_err(|_| lock_err())?;
+        let node = get_prop_hinted_mut(&mut root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        let type_name = prop_type_name(node);
+        let children = node.children_mut().ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "'{}' is a leaf node ({}), cannot add children",
+                self.full_path(),
+                type_name
+            ))
+        })?;
+        let idx = upsert_child(children, name, prop);
+        Ok(self.child_handle(name, idx))
+    }
+
     fn full_path(&self) -> String {
         if self.path_prefix.is_empty() {
             self.path.join("/")
@@ -456,6 +541,43 @@ impl WzNode {
             .unwrap_or_default())
     }
 
+    /// Alias for `children()`.
+    fn keys(&self) -> PyResult<Vec<String>> {
+        self.children()
+    }
+
+    /// Return `[(name, WzNode), ...]` for all direct children in a single read lock.
+    fn items(&self) -> PyResult<Vec<(String, WzNode)>> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        Ok(prop
+            .children()
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .map(|(i, (n, _))| (n.clone(), self.child_handle(n, i)))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Return `[WzNode, ...]` for all direct children in a single read lock.
+    fn values(&self) -> PyResult<Vec<WzNode>> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        Ok(prop
+            .children()
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .map(|(i, (n, _))| self.child_handle(n, i))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     /// Get a child node by name. Returns None if not found.
     fn get(&self, name: &str) -> PyResult<Option<WzNode>> {
         let root = self.root.read().map_err(|_| lock_err())?;
@@ -469,18 +591,7 @@ impl WzNode {
         let Some(idx) = children.iter().position(|(n, _)| n == name) else {
             return Ok(None);
         };
-        let mut new_path = self.path.clone();
-        new_path.push(name.to_string());
-        let mut new_hint = self.index_hint.clone();
-        new_hint.push(idx);
-        Ok(Some(WzNode {
-            root: Arc::clone(&self.root),
-            path: new_path,
-            index_hint: new_hint,
-            path_prefix: self.path_prefix.clone(),
-            iv: self.iv,
-            file_path: self.file_path.clone(),
-        }))
+        Ok(Some(self.child_handle(name, idx)))
     }
 
     /// Follow UOL links starting from this node (up to 32 hops). Returns None if broken or cyclic.
@@ -502,11 +613,17 @@ impl WzNode {
         }))
     }
 
-    /// Set the scalar value of this node (int, float, str, or (x, y) for Vector).
+    /// Set the scalar value of this node (int, float, str, or (x, y) / {'x', 'y'} for Vector).
     fn set(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut root = self.root.write().map_err(|_| lock_err())?;
         let prop = get_prop_hinted_mut(&mut root, &self.path, &self.index_hint)
             .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+
+        if matches!(prop, WzProperty::Vector { .. }) {
+            let (x, y) = extract_vector_xy(value)?;
+            *prop = WzProperty::Vector { x, y };
+            return Ok(());
+        }
 
         if let Ok(v) = value.extract::<i64>() {
             *prop = match prop {
@@ -550,50 +667,158 @@ impl WzNode {
         Ok(())
     }
 
-    /// Add a child node. The parent must be a container (SubProperty, Canvas, etc.).
+    /// Add or replace a child node. The parent must be a container (SubProperty, Canvas, etc.).
     fn add(&self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut root = self.root.write().map_err(|_| lock_err())?;
-        let prop = get_prop_hinted_mut(&mut root, &self.path, &self.index_hint)
-            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
-        let type_name = prop_type_name(prop);
-        let children = prop.children_mut().ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "'{}' is a leaf node ({}), cannot add children",
-                self.full_path(),
-                type_name
-            ))
-        })?;
-
         let new_prop = py_value_to_property(value)?;
-        if let Some(entry) = children.iter_mut().find(|(n, _)| n == name) {
-            entry.1 = new_prop;
-        } else {
-            children.push((name.to_string(), new_prop));
-        }
+        self.insert_child_prop(name, new_prop)?;
         Ok(())
     }
 
-    /// Add a child node with an explicit type. The parent must be a container.
-    fn add_typed(&self, name: &str, type_hint: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    /// Add or replace a child node with an explicit WZ type (all 16 types supported).
+    #[pyo3(signature = (name, type_hint, value = None))]
+    fn add_typed(
+        &self,
+        name: &str,
+        type_hint: &str,
+        value: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let new_prop = py_value_to_typed_property(type_hint, value)?;
+        self.insert_child_prop(name, new_prop)?;
+        Ok(())
+    }
+
+    /// Create or replace a property at a relative slash-separated path and return its WzNode.
+    #[pyo3(signature = (path, value = None, type_hint = None, create_parents = false))]
+    fn set_property(
+        &self,
+        path: &str,
+        value: Option<&Bound<'_, PyAny>>,
+        type_hint: Option<&str>,
+        create_parents: bool,
+    ) -> PyResult<WzNode> {
+        let parts = path_parts(path);
+        if parts.is_empty() {
+            return Err(PyValueError::new_err("Property path must not be empty"));
+        }
+        let new_prop = match type_hint {
+            Some(hint) => py_value_to_typed_property(hint, value)?,
+            None => match value {
+                Some(v) => py_value_to_property(v)?,
+                None => WzProperty::Null,
+            },
+        };
         let mut root = self.root.write().map_err(|_| lock_err())?;
-        let prop = get_prop_hinted_mut(&mut root, &self.path, &self.index_hint)
+        let node = get_prop_hinted_mut(&mut root, &self.path, &self.index_hint)
             .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
-        let type_name = prop_type_name(prop);
-        let children = prop.children_mut().ok_or_else(|| {
+        let type_name = prop_type_name(node);
+        let children = node.children_mut().ok_or_else(|| {
             PyValueError::new_err(format!(
                 "'{}' is a leaf node ({}), cannot add children",
                 self.full_path(),
                 type_name
             ))
         })?;
+        let rel_hints = set_property_at_path(children, &parts, new_prop, create_parents)?;
+        let mut new_path = self.path.clone();
+        new_path.extend(parts.into_iter().map(str::to_string));
+        let mut new_hint = self.index_hint.clone();
+        new_hint.extend(rel_hints);
+        Ok(WzNode {
+            root: Arc::clone(&self.root),
+            path: new_path,
+            index_hint: new_hint,
+            path_prefix: self.path_prefix.clone(),
+            iv: self.iv,
+            file_path: self.file_path.clone(),
+        })
+    }
 
-        let new_prop = py_value_to_typed_property(type_hint, value)?;
-        if let Some(entry) = children.iter_mut().find(|(n, _)| n == name) {
-            entry.1 = new_prop;
-        } else {
-            children.push((name.to_string(), new_prop));
-        }
-        Ok(())
+    /// Add or replace an empty SubProperty container and return its WzNode.
+    fn add_subproperty(&self, name: &str) -> PyResult<WzNode> {
+        self.insert_child_prop(
+            name,
+            WzProperty::SubProperty {
+                properties: Vec::new(),
+            },
+        )
+    }
+
+    /// Add or replace a Vector(x, y) child and return its WzNode.
+    fn add_vector(&self, name: &str, x: i32, y: i32) -> PyResult<WzNode> {
+        self.insert_child_prop(name, WzProperty::Vector { x, y })
+    }
+
+    /// Add or replace a Canvas child from RGBA8888 bytes and return its WzNode.
+    #[pyo3(signature = (name, rgba, width, height, format = 2))]
+    fn add_canvas(
+        &self,
+        name: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> PyResult<WzNode> {
+        let prop = make_canvas_property(rgba, width, height, format)?;
+        self.insert_child_prop(name, prop)
+    }
+
+    /// Alias for `add_canvas(name, rgba, width, height, format=2)`.
+    #[pyo3(signature = (name, rgba, width, height, format = 2))]
+    fn add_canvas_rgba(
+        &self,
+        name: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> PyResult<WzNode> {
+        self.add_canvas(name, rgba, width, height, format)
+    }
+
+    /// Add or replace a Canvas child directly from standard PNG bytes and return its WzNode.
+    #[pyo3(signature = (name, png_bytes, format = 2))]
+    fn add_canvas_png(&self, name: &str, png_bytes: &[u8], format: u32) -> PyResult<WzNode> {
+        let prop = make_canvas_from_png(png_bytes, format)?;
+        self.insert_child_prop(name, prop)
+    }
+
+    /// Add or replace a Convex container (optionally initialized with `(x, y)` points).
+    #[pyo3(signature = (name, points = None))]
+    fn add_convex(&self, name: &str, points: Option<Vec<(i32, i32)>>) -> PyResult<WzNode> {
+        let pts = points
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y))| (i.to_string(), WzProperty::Vector { x, y }))
+            .collect();
+        self.insert_child_prop(name, WzProperty::Convex { points: pts })
+    }
+
+    /// Add or replace a Sound child and return its WzNode.
+    #[pyo3(signature = (name, data, duration_ms = 0, header = None))]
+    fn add_sound(
+        &self,
+        name: &str,
+        data: Vec<u8>,
+        duration_ms: i32,
+        header: Option<Vec<u8>>,
+    ) -> PyResult<WzNode> {
+        let prop = make_sound_property(data, duration_ms, header);
+        self.insert_child_prop(name, prop)
+    }
+
+    /// Add or replace a RawData child (`raw_type=1` supports child properties) and return its WzNode.
+    #[pyo3(signature = (name, data = Vec::new(), raw_type = 1))]
+    fn add_raw_data(&self, name: &str, data: Vec<u8>, raw_type: u8) -> PyResult<WzNode> {
+        let prop = make_raw_data_property(data, raw_type);
+        self.insert_child_prop(name, prop)
+    }
+
+    /// Add or replace a Video child and return its WzNode.
+    #[pyo3(signature = (name, data = Vec::new(), video_type = 0))]
+    fn add_video(&self, name: &str, data: Vec<u8>, video_type: u8) -> PyResult<WzNode> {
+        let prop = make_video_property(data, video_type);
+        self.insert_child_prop(name, prop)
     }
 
     /// Remove a named child node. Returns True if removed, False if not found.
@@ -658,8 +883,6 @@ impl WzNode {
     }
 
     /// Decode a Canvas node to raw RGBA8888 bytes, returning (rgba_bytes, width, height).
-    /// Automatically handles plain zlib, raw deflate, GMS/MSEA chunk-encrypted canvases,
-    /// scale upscaling, and `/_Canvas/` `_outlink` shards.
     #[pyo3(signature = (strict = false))]
     fn decode_canvas<'py>(
         &self,
@@ -678,7 +901,7 @@ impl WzNode {
         Ok(PyBytes::new(py, &png))
     }
 
-    /// Replace the Canvas pixel data with new RGBA8888 bytes (encoded as BGRA8888).
+    /// Replace the Canvas pixel data with new RGBA8888 bytes (default BGRA8888).
     #[pyo3(signature = (rgba, width, height, format = 2))]
     fn replace_canvas(&self, rgba: &[u8], width: u32, height: u32, format: u32) -> PyResult<()> {
         let mut root = self.root.write().map_err(|_| lock_err())?;
@@ -719,6 +942,104 @@ impl WzNode {
             WzProperty::Sound(s) => Ok(PyBytes::new(py, s.data.as_bytes())),
             other => Err(PyValueError::new_err(format!(
                 "Node '{}' is {}, not Sound",
+                self.full_path(),
+                prop_type_name(other)
+            ))),
+        }
+    }
+
+    /// Return duration in milliseconds for a Sound node.
+    fn sound_duration(&self) -> PyResult<i32> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        match prop {
+            WzProperty::Sound(s) => Ok(s.duration_ms),
+            other => Err(PyValueError::new_err(format!(
+                "Node '{}' is {}, not Sound",
+                self.full_path(),
+                prop_type_name(other)
+            ))),
+        }
+    }
+
+    /// Return the raw media header bytes of a Sound node.
+    fn sound_header<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        match prop {
+            WzProperty::Sound(s) => Ok(PyBytes::new(py, &s.header)),
+            other => Err(PyValueError::new_err(format!(
+                "Node '{}' is {}, not Sound",
+                self.full_path(),
+                prop_type_name(other)
+            ))),
+        }
+    }
+
+    /// Extract raw bytes from a RawData, Lua, or Video node.
+    fn extract_raw_data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        match prop {
+            WzProperty::RawData(r) => Ok(PyBytes::new(py, r.data.as_bytes())),
+            WzProperty::Lua(b) => Ok(PyBytes::new(py, b.as_bytes())),
+            WzProperty::Video(v) => {
+                let bytes = v.video_data.as_ref().map(BlobData::as_bytes).unwrap_or(&[]);
+                Ok(PyBytes::new(py, bytes))
+            }
+            other => Err(PyValueError::new_err(format!(
+                "Node '{}' is {}, not RawData/Lua/Video",
+                self.full_path(),
+                prop_type_name(other)
+            ))),
+        }
+    }
+
+    /// Extract raw video bytes from a Video node.
+    fn extract_video<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        match prop {
+            WzProperty::Video(v) => {
+                let bytes = v.video_data.as_ref().map(BlobData::as_bytes).unwrap_or(&[]);
+                Ok(PyBytes::new(py, bytes))
+            }
+            other => Err(PyValueError::new_err(format!(
+                "Node '{}' is {}, not Video",
+                self.full_path(),
+                prop_type_name(other)
+            ))),
+        }
+    }
+
+    /// Return `raw_type` of a RawData node (1 = has optional child properties).
+    fn raw_data_type(&self) -> PyResult<u8> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        match prop {
+            WzProperty::RawData(r) => Ok(r.raw_type),
+            other => Err(PyValueError::new_err(format!(
+                "Node '{}' is {}, not RawData",
+                self.full_path(),
+                prop_type_name(other)
+            ))),
+        }
+    }
+
+    /// Return `video_type` of a Video node.
+    fn video_type(&self) -> PyResult<u8> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        match prop {
+            WzProperty::Video(v) => Ok(v.video_type),
+            other => Err(PyValueError::new_err(format!(
+                "Node '{}' is {}, not Video",
                 self.full_path(),
                 prop_type_name(other)
             ))),
@@ -779,6 +1100,34 @@ impl WzNode {
         self.full_path()
     }
 
+    fn __len__(&self) -> PyResult<usize> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let prop = get_prop_hinted(&root, &self.path, &self.index_hint)
+            .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        Ok(prop.children().map(<[_]>::len).unwrap_or(0))
+    }
+
+    fn __contains__(&self, name: &str) -> PyResult<bool> {
+        let root = self.root.read().map_err(|_| lock_err())?;
+        let Some(prop) = get_prop_hinted(&root, &self.path, &self.index_hint) else {
+            return Ok(false);
+        };
+        Ok(prop
+            .children()
+            .is_some_and(|c| c.iter().any(|(n, _)| n == name)))
+    }
+
+    fn __getitem__(&self, name: &str) -> PyResult<WzNode> {
+        self.get(name)?
+            .ok_or_else(|| PyKeyError::new_err(name.to_string()))
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let names = self.children()?;
+        let list = PyList::new(py, names)?;
+        list.call_method0("__iter__")
+    }
+
     fn __repr__(&self) -> PyResult<String> {
         let path_str = self.full_path();
         let type_name = self
@@ -800,8 +1149,51 @@ pub struct WzImage {
     pub(crate) file_path: Option<Arc<PathBuf>>,
 }
 
+impl WzImage {
+    fn root_child_handle(&self, name: &str, idx: usize) -> WzNode {
+        WzNode {
+            root: Arc::clone(&self.props),
+            path: vec![name.to_string()],
+            index_hint: vec![idx],
+            path_prefix: Vec::new(),
+            iv: self.iv,
+            file_path: self.file_path.clone(),
+        }
+    }
+
+    fn insert_root_prop(&self, name: &str, prop: WzProperty) -> PyResult<WzNode> {
+        let mut root = self.props.write().map_err(|_| lock_err())?;
+        let idx = upsert_child(&mut root, name, prop);
+        Ok(self.root_child_handle(name, idx))
+    }
+
+    pub(crate) fn build_bytes_internal(&self) -> PyResult<Vec<u8>> {
+        let root = self.props.read().map_err(|_| lock_err())?;
+        save_hotfix_data_wz(&root, self.iv).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
 #[pymethods]
 impl WzImage {
+    /// Create a blank WzImage from scratch (`version`: "bms", "gms", "ems"/"msea").
+    #[new]
+    #[pyo3(signature = (version = "bms"))]
+    fn py_new(version: &str) -> PyResult<Self> {
+        let iv = version_to_iv(version)?;
+        Ok(Self {
+            props: Arc::new(RwLock::new(Vec::new())),
+            iv,
+            file_path: None,
+        })
+    }
+
+    /// Create a blank WzImage from scratch (static constructor alias for `WzImage(version)`).
+    #[staticmethod]
+    #[pyo3(signature = (version = "bms"))]
+    fn new(version: &str) -> PyResult<Self> {
+        Self::py_new(version)
+    }
+
     /// Open a standalone img file (hotfix Data.wz or any bare WzImage binary).
     #[staticmethod]
     #[pyo3(signature = (path, version = "auto"))]
@@ -830,6 +1222,37 @@ impl WzImage {
             iv: parsed.detected_iv,
             file_path: None,
         })
+    }
+
+    /// List root-level keys of a standalone `.img` file via streaming seek (skips all values).
+    #[staticmethod]
+    #[pyo3(signature = (path, version = "auto"))]
+    fn root_keys(path: &str, version: &str) -> PyResult<Vec<String>> {
+        read_img_root_keys_from_file(Path::new(path), version)
+    }
+
+    /// List root-level keys from standalone `.img` bytes without parsing any property values.
+    #[staticmethod]
+    #[pyo3(signature = (data, version = "auto"))]
+    fn root_keys_from_bytes(data: &[u8], version: &str) -> PyResult<Vec<String>> {
+        let iv_hint = version_to_iv_hint(version)?;
+        let (keys, _) = rs_parse_img_root_keys(data, iv_hint)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(keys)
+    }
+
+    /// Parse only a single slash-separated path from a standalone `.img` file via streaming seek.
+    #[staticmethod]
+    #[pyo3(signature = (path, prop_path, version = "auto"))]
+    fn open_path(path: &str, prop_path: &str, version: &str) -> PyResult<Option<WzNode>> {
+        read_img_path_from_file(Path::new(path), prop_path, version)
+    }
+
+    /// Parse only a single slash-separated path from `.img` bytes lazily (zero-copy blobs).
+    #[staticmethod]
+    #[pyo3(signature = (data, prop_path, version = "auto"))]
+    fn parse_path_lazy(data: &[u8], prop_path: &str, version: &str) -> PyResult<Option<WzNode>> {
+        read_img_path_from_bytes(data.to_vec(), prop_path, version)
     }
 
     /// Get a node by slash-separated path, e.g. "info/hp". Returns None if not found.
@@ -875,33 +1298,174 @@ impl WzImage {
         Ok(root.iter().map(|(n, _)| n.clone()).collect())
     }
 
+    /// Alias for `children()`.
+    fn keys(&self) -> PyResult<Vec<String>> {
+        self.children()
+    }
+
+    /// Return `[(name, WzNode), ...]` for all root nodes in a single read lock.
+    fn items(&self) -> PyResult<Vec<(String, WzNode)>> {
+        let root = self.props.read().map_err(|_| lock_err())?;
+        Ok(root
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| (n.clone(), self.root_child_handle(n, i)))
+            .collect())
+    }
+
+    /// Return `[WzNode, ...]` for all root nodes in a single read lock.
+    fn values(&self) -> PyResult<Vec<WzNode>> {
+        let root = self.props.read().map_err(|_| lock_err())?;
+        Ok(root
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| self.root_child_handle(n, i))
+            .collect())
+    }
+
     /// Detected or configured encryption version ("gms", "ems", "bms", or "custom").
     fn version(&self) -> &'static str {
         iv_to_version_name(self.iv)
     }
 
-    /// Add or replace a root-level node. `value` may be int, float, str, or bytes.
+    /// Add or replace a root-level node. `value` may be None, int, float, str, bytes, or dict.
     fn add(&self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let new_prop = py_value_to_property(value)?;
-        let mut root = self.props.write().map_err(|_| lock_err())?;
-        if let Some(entry) = root.iter_mut().find(|(n, _)| n == name) {
-            entry.1 = new_prop;
-        } else {
-            root.push((name.to_string(), new_prop));
-        }
+        self.insert_root_prop(name, new_prop)?;
         Ok(())
     }
 
-    /// Add or replace a root-level node with an explicit type.
-    fn add_typed(&self, name: &str, type_hint: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    /// Add or replace a root-level node with an explicit WZ type (all 16 types supported).
+    #[pyo3(signature = (name, type_hint, value = None))]
+    fn add_typed(
+        &self,
+        name: &str,
+        type_hint: &str,
+        value: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
         let new_prop = py_value_to_typed_property(type_hint, value)?;
-        let mut root = self.props.write().map_err(|_| lock_err())?;
-        if let Some(entry) = root.iter_mut().find(|(n, _)| n == name) {
-            entry.1 = new_prop;
-        } else {
-            root.push((name.to_string(), new_prop));
-        }
+        self.insert_root_prop(name, new_prop)?;
         Ok(())
+    }
+
+    /// Create or replace a property at a slash-separated path and return its WzNode.
+    #[pyo3(signature = (path, value = None, type_hint = None, create_parents = false))]
+    fn set_property(
+        &self,
+        path: &str,
+        value: Option<&Bound<'_, PyAny>>,
+        type_hint: Option<&str>,
+        create_parents: bool,
+    ) -> PyResult<WzNode> {
+        let parts = path_parts(path);
+        if parts.is_empty() {
+            return Err(PyValueError::new_err("Property path must not be empty"));
+        }
+        let new_prop = match type_hint {
+            Some(hint) => py_value_to_typed_property(hint, value)?,
+            None => match value {
+                Some(v) => py_value_to_property(v)?,
+                None => WzProperty::Null,
+            },
+        };
+        let mut root = self.props.write().map_err(|_| lock_err())?;
+        let hints = set_property_at_path(&mut root, &parts, new_prop, create_parents)?;
+        Ok(WzNode {
+            root: Arc::clone(&self.props),
+            path: parts.into_iter().map(str::to_string).collect(),
+            index_hint: hints,
+            path_prefix: Vec::new(),
+            iv: self.iv,
+            file_path: self.file_path.clone(),
+        })
+    }
+
+    /// Add or replace an empty root SubProperty container and return its WzNode.
+    fn add_subproperty(&self, name: &str) -> PyResult<WzNode> {
+        self.insert_root_prop(
+            name,
+            WzProperty::SubProperty {
+                properties: Vec::new(),
+            },
+        )
+    }
+
+    /// Add or replace a root Vector(x, y) node and return its WzNode.
+    fn add_vector(&self, name: &str, x: i32, y: i32) -> PyResult<WzNode> {
+        self.insert_root_prop(name, WzProperty::Vector { x, y })
+    }
+
+    /// Add or replace a root Canvas node from RGBA8888 bytes and return its WzNode.
+    #[pyo3(signature = (name, rgba, width, height, format = 2))]
+    fn add_canvas(
+        &self,
+        name: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> PyResult<WzNode> {
+        let prop = make_canvas_property(rgba, width, height, format)?;
+        self.insert_root_prop(name, prop)
+    }
+
+    /// Alias for `add_canvas(name, rgba, width, height, format=2)`.
+    #[pyo3(signature = (name, rgba, width, height, format = 2))]
+    fn add_canvas_rgba(
+        &self,
+        name: &str,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> PyResult<WzNode> {
+        self.add_canvas(name, rgba, width, height, format)
+    }
+
+    /// Add or replace a root Canvas node directly from standard PNG bytes and return its WzNode.
+    #[pyo3(signature = (name, png_bytes, format = 2))]
+    fn add_canvas_png(&self, name: &str, png_bytes: &[u8], format: u32) -> PyResult<WzNode> {
+        let prop = make_canvas_from_png(png_bytes, format)?;
+        self.insert_root_prop(name, prop)
+    }
+
+    /// Add or replace a root Convex container (optionally initialized with `(x, y)` points).
+    #[pyo3(signature = (name, points = None))]
+    fn add_convex(&self, name: &str, points: Option<Vec<(i32, i32)>>) -> PyResult<WzNode> {
+        let pts = points
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y))| (i.to_string(), WzProperty::Vector { x, y }))
+            .collect();
+        self.insert_root_prop(name, WzProperty::Convex { points: pts })
+    }
+
+    /// Add or replace a root Sound node and return its WzNode.
+    #[pyo3(signature = (name, data, duration_ms = 0, header = None))]
+    fn add_sound(
+        &self,
+        name: &str,
+        data: Vec<u8>,
+        duration_ms: i32,
+        header: Option<Vec<u8>>,
+    ) -> PyResult<WzNode> {
+        let prop = make_sound_property(data, duration_ms, header);
+        self.insert_root_prop(name, prop)
+    }
+
+    /// Add or replace a root RawData node and return its WzNode.
+    #[pyo3(signature = (name, data = Vec::new(), raw_type = 1))]
+    fn add_raw_data(&self, name: &str, data: Vec<u8>, raw_type: u8) -> PyResult<WzNode> {
+        let prop = make_raw_data_property(data, raw_type);
+        self.insert_root_prop(name, prop)
+    }
+
+    /// Add or replace a root Video node and return its WzNode.
+    #[pyo3(signature = (name, data = Vec::new(), video_type = 0))]
+    fn add_video(&self, name: &str, data: Vec<u8>, video_type: u8) -> PyResult<WzNode> {
+        let prop = make_video_property(data, video_type);
+        self.insert_root_prop(name, prop)
     }
 
     /// Remove a root-level node by name. Returns True if removed.
@@ -995,16 +1559,30 @@ impl WzImage {
         Ok(out)
     }
 
+    fn __len__(&self) -> PyResult<usize> {
+        Ok(self.props.read().map_err(|_| lock_err())?.len())
+    }
+
+    fn __contains__(&self, path: &str) -> PyResult<bool> {
+        let parts = path_parts(path);
+        let root = self.props.read().map_err(|_| lock_err())?;
+        Ok(resolve_path_with_hints(&root, &parts).is_some())
+    }
+
+    fn __getitem__(&self, path: &str) -> PyResult<WzNode> {
+        self.get(path)?
+            .ok_or_else(|| PyKeyError::new_err(path.to_string()))
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let names = self.children()?;
+        let list = PyList::new(py, names)?;
+        list.call_method0("__iter__")
+    }
+
     fn __repr__(&self) -> String {
         let count = self.props.read().map(|r| r.len()).unwrap_or(0);
         format!("WzImage({} root nodes)", count)
-    }
-}
-
-impl WzImage {
-    pub(crate) fn build_bytes_internal(&self) -> PyResult<Vec<u8>> {
-        let root = self.props.read().map_err(|_| lock_err())?;
-        save_hotfix_data_wz(&root, self.iv).map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 }
 
@@ -1273,6 +1851,26 @@ impl PyWzFile {
             .is_64bit)
     }
 
+    fn __len__(&self) -> PyResult<usize> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| lock_err())?
+            .archive
+            .list_images()
+            .len())
+    }
+
+    fn __contains__(&self, name: &str) -> PyResult<bool> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| lock_err())?
+            .archive
+            .find_image(name)
+            .is_some())
+    }
+
     fn __repr__(&self) -> PyResult<String> {
         let guard = self.inner.lock().map_err(|_| lock_err())?;
         let count = guard.archive.list_images().len();
@@ -1358,6 +1956,91 @@ impl PyWzFile {
     }
 }
 
+// ── Single-IMG partial read & IV detection functions ─────────────────
+
+/// Parse only the single property at `path` from `.img` bytes (zero-copy) or a file path (seek).
+#[pyfunction]
+#[pyo3(signature = (source, path, version = "auto"))]
+fn parse_img_path_lazy(
+    source: &Bound<'_, PyAny>,
+    path: &str,
+    version: &str,
+) -> PyResult<Option<WzNode>> {
+    if let Ok(b) = source.cast::<PyBytes>() {
+        return read_img_path_from_bytes(b.as_bytes().to_vec(), path, version);
+    }
+    if let Ok(b) = source.cast::<PyByteArray>() {
+        return read_img_path_from_bytes(b.to_vec(), path, version);
+    }
+    if let Ok(file_path) = source.extract::<PathBuf>() {
+        return read_img_path_from_file(&file_path, path, version);
+    }
+    Err(PyValueError::new_err(
+        "source must be bytes or a file path (str / PathLike)",
+    ))
+}
+
+/// List root-level keys of a standalone `.img` from bytes or a file path without parsing values.
+#[pyfunction]
+#[pyo3(signature = (source, version = "auto"))]
+fn parse_img_root_keys(source: &Bound<'_, PyAny>, version: &str) -> PyResult<Vec<String>> {
+    if let Ok(b) = source.cast::<PyBytes>() {
+        let iv_hint = version_to_iv_hint(version)?;
+        let (keys, _) = rs_parse_img_root_keys(b.as_bytes(), iv_hint)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        return Ok(keys);
+    }
+    if let Ok(b) = source.cast::<PyByteArray>() {
+        let iv_hint = version_to_iv_hint(version)?;
+        let raw = b.to_vec();
+        let (keys, _) = rs_parse_img_root_keys(&raw, iv_hint)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        return Ok(keys);
+    }
+    if let Ok(file_path) = source.extract::<PathBuf>() {
+        return read_img_root_keys_from_file(&file_path, version);
+    }
+    Err(PyValueError::new_err(
+        "source must be bytes or a file path (str / PathLike)",
+    ))
+}
+
+/// Detect the encryption variant ("gms", "ems", "bms", or "custom") of a standalone `.img`
+/// from bytes or a file path without parsing its property tree.
+#[pyfunction]
+#[pyo3(signature = (source, version = "auto"))]
+fn detect_image_iv(source: &Bound<'_, PyAny>, version: &str) -> PyResult<&'static str> {
+    let iv_hint = version_to_iv_hint(version)?;
+    if let Ok(b) = source.cast::<PyBytes>() {
+        let iv = rs_detect_image_iv(b.as_bytes(), iv_hint)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        return Ok(iv_to_version_name(iv));
+    }
+    if let Ok(b) = source.cast::<PyByteArray>() {
+        let raw = b.to_vec();
+        let iv = rs_detect_image_iv(&raw, iv_hint)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        return Ok(iv_to_version_name(iv));
+    }
+    if let Ok(file_path) = source.extract::<PathBuf>() {
+        let mut file = File::open(&file_path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let mut head = [0u8; 256];
+        let n = file
+            .read(&mut head)
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        if let Ok(iv) = rs_detect_image_iv(&head[..n], iv_hint) {
+            return Ok(iv_to_version_name(iv));
+        }
+        let raw = std::fs::read(&file_path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let iv = rs_detect_image_iv(&raw, iv_hint)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        return Ok(iv_to_version_name(iv));
+    }
+    Err(PyValueError::new_err(
+        "source must be bytes or a file path (str / PathLike)",
+    ))
+}
+
 // ── Module ────────────────────────────────────────────────────────────
 
 #[pymodule]
@@ -1365,5 +2048,11 @@ fn _wzlib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWzFile>()?;
     m.add_class::<WzImage>()?;
     m.add_class::<WzNode>()?;
+    m.add_class::<PyMsFile>()?;
+    m.add_function(wrap_pyfunction!(parse_ms_file, m)?)?;
+    m.add_function(wrap_pyfunction!(build_ms_file, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_img_path_lazy, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_img_root_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_image_iv, m)?)?;
     Ok(())
 }
