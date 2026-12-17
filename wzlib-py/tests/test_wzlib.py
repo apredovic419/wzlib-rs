@@ -1960,3 +1960,278 @@ class TestWzltoolCliEndToEnd:
             capsys,
         )
         assert code == 0 and out_lua.read_bytes() == b"return 42"
+
+
+# ── Review-fix regressions ───────────────────────────────────────────────────
+
+
+class TestReviewFixes:
+    """Regression tests for code-review findings (path normalization, LRU cache, validation, CLI)."""
+
+    def test_wz_image_path_normalization_cache_and_save(self, tmp_path, monkeypatch, capsys):
+        """Leading/trailing/repeated slashes share one WzFile cache entry and persist on save."""
+        import json
+
+        a_img = WzImage.new("gms")
+        a_img.add_subproperty("info").add("hp", 100)
+        mob_img = WzImage.new("gms")
+        mob_img.add_subproperty("info").add("hp", 200)
+
+        wz_path = tmp_path / "T.wz"
+        WzFile.build_to_file(
+            [("a.img", a_img.build()), ("Mob/0100100.img", mob_img.build())],
+            str(wz_path),
+            version="gms",
+            patch_version=83,
+        )
+
+        # Direct Python API: leading/trailing/repeated slashes share one cache entry
+        wz = WzFile.open(str(wz_path))
+        assert "/a.img" in wz
+        assert "/Mob//0100100.img/" in wz
+
+        wz.image("/a.img")["info/hp"].set(555)
+        assert wz.image("a.img")["info/hp"].as_int() == 555
+        assert wz.parse_image_path("a.img/", "info/hp").as_int() == 555
+        assert wz.image_root_keys("/a.img") == ["info"]
+
+        wz.image("/Mob//0100100.img/")["info/hp"].set(666)
+        out_wz = tmp_path / "T_saved.wz"
+        wz.save(str(out_wz))
+
+        reopened = WzFile.open(str(out_wz))
+        assert reopened.image("a.img")["info/hp"].as_int() == 555
+        assert reopened.image("Mob/0100100.img")["info/hp"].as_int() == 666
+
+        # Evict via slash-prefixed path actually evicts the canonical entry
+        reopened.image("a.img")["info/hp"].set(999)
+        reopened.evict_image("/a.img/")
+        assert reopened.image("a.img")["info/hp"].as_int() == 555
+
+        # CLI repro: leading slash on `wzltool set` must persist
+        code, _, _ = _run_cli(
+            ["set", str(wz_path), "/a.img/info/hp", "777"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0
+        code, out, _ = _run_cli(
+            ["--json", "get", str(wz_path), "a.img/info/hp"],
+            monkeypatch,
+            capsys,
+        )
+        assert code == 0 and json.loads(out)["value"] == 777
+
+    def test_outlink_lru_shard_cache_eviction_and_error_reporting(self, tmp_path):
+        """_outlink shard cache evicts beyond 32 shards and surfaces parse/IO failures."""
+        import os
+
+        canvas_dir = tmp_path / "_Canvas"
+        canvas_dir.mkdir()
+
+        # Build 40 shards (> MAX_CACHED_SHARDS = 32); put targets in shard 0 and shard 39.
+        empty_img = WzImage.new("gms")
+        empty_img.add("dummy", 1)
+        empty_bytes = empty_img.build()
+
+        shard0_img = WzImage.new("gms")
+        shard0_img.add_subproperty("stand").add_canvas("0", bytes([11, 22, 33, 255]), 1, 1)
+        shard39_img = WzImage.new("gms")
+        shard39_img.add_subproperty("stand").add_canvas("0", bytes([44, 55, 66, 255]), 1, 1)
+
+        for idx in range(40):
+            if idx == 0:
+                entries = [("first.img", shard0_img.build())]
+            elif idx == 39:
+                entries = [("last.img", shard39_img.build())]
+            else:
+                entries = [(f"pad_{idx}.img", empty_bytes)]
+            WzFile.build_to_file(
+                entries,
+                str(canvas_dir / f"_Canvas_{idx:03d}.wz"),
+                version="gms",
+                patch_version=83,
+            )
+
+        npc_img = WzImage.new("gms")
+        c_last = npc_img.add_subproperty("last").add_canvas("0", bytes([0, 0, 0, 0]), 1, 1)
+        c_last.add("_outlink", "Npc/_Canvas/last.img/stand/0")
+        c_first = npc_img.add_subproperty("first").add_canvas("0", bytes([0, 0, 0, 0]), 1, 1)
+        c_first.add("_outlink", "Npc/_Canvas/first.img/stand/0")
+
+        npc_wz = tmp_path / "Npc.wz"
+        WzFile.build_to_file(
+            [("0900012.img", npc_img.build())],
+            str(npc_wz),
+            version="gms",
+            patch_version=83,
+        )
+
+        wz = WzFile.open(str(npc_wz))
+        # Resolving shard 39 scans all 40 shards (evicting older ones past 32)
+        rgba_last, w, h = wz.image("0900012.img")["last/0"].decode_canvas(strict=True)
+        assert (w, h) == (1, 1) and rgba_last == bytes([44, 55, 66, 255])
+        # Re-resolving shard 0 after eviction still works cleanly
+        rgba_first, w, h = wz.image("0900012.img")["first/0"].decode_canvas(strict=True)
+        assert (w, h) == (1, 1) and rgba_first == bytes([11, 22, 33, 255])
+
+        # Corrupt shard parse error is surfaced when target isn't found
+        corrupt_dir = tmp_path / "corrupt"
+        corrupt_canvas = corrupt_dir / "_Canvas"
+        corrupt_canvas.mkdir(parents=True)
+        (corrupt_canvas / "_Canvas_000.wz").write_bytes(b"NOT_A_VALID_WZ_FILE")
+
+        bad_img = WzImage.new("gms")
+        c_bad = bad_img.add_canvas("0", bytes([0, 0, 0, 0]), 1, 1)
+        c_bad.add("_outlink", "Npc/_Canvas/missing.img/stand/0")
+        bad_wz = corrupt_dir / "Npc.wz"
+        WzFile.build_to_file(
+            [("bad.img", bad_img.build())],
+            str(bad_wz),
+            version="gms",
+            patch_version=83,
+        )
+        with pytest.raises(RuntimeError, match="last shard error"):
+            WzFile.open(str(bad_wz)).image("bad.img")["0"].decode_canvas(strict=True)
+
+        # Real I/O error (unreadable shard) propagates as OSError instead of silent miss
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            io_dir = tmp_path / "io_err"
+            io_canvas = io_dir / "_Canvas"
+            io_canvas.mkdir(parents=True)
+            locked = io_canvas / "_Canvas_000.wz"
+            locked.write_bytes(b"PKG1" + b"\x00" * 64)
+            locked.chmod(0o000)
+            try:
+                io_wz = io_dir / "Npc.wz"
+                WzFile.build_to_file(
+                    [("bad.img", bad_img.build())],
+                    str(io_wz),
+                    version="gms",
+                    patch_version=83,
+                )
+                with pytest.raises(OSError):
+                    WzFile.open(str(io_wz)).image("bad.img")["0"].decode_canvas(strict=True)
+            finally:
+                locked.chmod(0o600)
+
+    def test_tree_builder_validation_strict_bytes_convex_lua_and_list_vectors(self):
+        """Strict bytes extraction, Convex vector-only rule, root-only Lua, and list vectors."""
+        img = WzImage.new("bms")
+
+        # 1. Lists/tuples of ints must NOT be accepted as Lua/bytes
+        with pytest.raises(ValueError):
+            img.add("tup", (1, 2))
+        with pytest.raises(ValueError):
+            img.add("lst", [1, 2])
+        with pytest.raises(ValueError):
+            img.add("d", {"origin": [1, 2]})
+        with pytest.raises(ValueError, match="bytes"):
+            img.add_typed("bad_lua", "lua", [1, 2])
+        with pytest.raises(ValueError):
+            img.add_typed("bad_raw", "rawdata", [1, 2])
+
+        # 2. Convex accepts only Vector children
+        cv = img.add_convex("cv", [[1, 2], [3, 4]])
+        assert cv["0"].as_vec() == (1, 2)
+        assert cv["1"].as_vec() == (3, 4)
+
+        with pytest.raises(ValueError, match="Convex"):
+            cv.add("bad_int", 123)
+        with pytest.raises(ValueError, match="Convex"):
+            cv.add_typed("bad_str", "string", "oops")
+        with pytest.raises(ValueError, match="Convex"):
+            cv.set_property("bad_prop", 42)
+        with pytest.raises(ValueError, match="Convex"):
+            img.set_property("cv/bad_root", "nope")
+        with pytest.raises(ValueError, match="Convex"):
+            img.set_property("cv/sub/pt", [7, 8], type_hint="vector", create_parents=True)
+
+        cv.add_vector("2", 5, 6)
+        assert cv["2"].as_vec() == (5, 6)
+
+        # List points also work in add_typed("convex"), add_convex on WzNode, and Vector set/add_typed
+        sub = img.add_subproperty("sub")
+        cv2 = sub.add_convex("cv2", [[10, 20], (30, 40), {"x": 50, "y": 60}, "70,80"])
+        assert [cv2[str(i)].as_vec() for i in range(4)] == [(10, 20), (30, 40), (50, 60), (70, 80)]
+        img.add_typed("cv3", "convex", [[1, -1]])
+        assert img["cv3/0"].as_vec() == (1, -1)
+
+        with pytest.raises(ValueError):
+            img.add_convex("bad_cv", "1,2")
+
+        img.add_typed("v", "vector", [11, 22])
+        assert img["v"].as_vec() == (11, 22)
+        img["v"].set([33, 44])
+        assert img["v"].as_vec() == (33, 44)
+
+        # 3. Lua is forbidden inside containers and nested dicts, allowed at WzImage root
+        with pytest.raises(ValueError, match="Lua"):
+            sub.add("l", b"return 1")
+        with pytest.raises(ValueError, match="Lua"):
+            sub.add_typed("l", "lua", b"return 1")
+        with pytest.raises(ValueError, match="Lua"):
+            sub.set_property("l", b"return 1")
+        with pytest.raises(ValueError, match="Lua"):
+            img.set_property("sub/l", b"return 1")
+        with pytest.raises(ValueError, match="Lua"):
+            img.add("nested_lua", {"l": b"return 1"})
+
+        # Roundtrip non-Lua tree cleanly
+        rebuilt = WzImage.from_bytes(img.build())
+        assert rebuilt["cv/2"].as_vec() == (5, 6)
+        assert rebuilt["sub/cv2/3"].as_vec() == (70, 80)
+        assert rebuilt["v"].as_vec() == (33, 44)
+
+        # Sole root Lua image still works and roundtrips
+        lua_img = WzImage.new("bms")
+        lua_img.add("Script", b"return 99")
+        assert WzImage.from_bytes(lua_img.build())["Script"].extract_raw_data() == b"return 99"
+
+    def test_ms_remove_entry_clears_entry_index(self):
+        """MsFile.remove_entry prevents subsequent reads of the removed entry."""
+        img = WzImage.new("bms")
+        img.add("hp", 123)
+        ms_bytes = build_ms_file("Test.ms", [("a.img", img.build())], salt="salt", version=1)
+        ms = parse_ms_file(ms_bytes, file_name="Test.ms")
+
+        assert "a.img" in ms
+        assert ms.remove_entry("a.img") is True
+        assert "a.img" not in ms
+        assert ms.remove_entry("a.img") is False
+
+        with pytest.raises(KeyError):
+            ms.get_image_bytes("a.img")
+        with pytest.raises(KeyError):
+            ms.image("a.img")
+        with pytest.raises(KeyError):
+            ms.parse_image_path("a.img", "hp")
+        with pytest.raises(KeyError):
+            ms.image_root_keys("a.img")
+
+    def test_canvas_dimension_overflow_rejected(self):
+        """Canvas dimensions >= 2^31 raise ValueError instead of wrapping negative."""
+        img = WzImage.new("bms")
+        with pytest.raises(ValueError, match="exceed i32::MAX"):
+            img.add_canvas("big_w", b"", 2**31, 1)
+        with pytest.raises(ValueError, match="exceed i32::MAX"):
+            img.add_canvas("big_h", b"", 1, 2**31)
+
+        c = img.add_canvas("ok", bytes([1, 2, 3, 4]), 1, 1)
+        with pytest.raises(ValueError, match="exceed i32::MAX"):
+            c.replace_canvas(b"", 2**31, 1)
+
+    def test_cli_parse_bytes_input_clear_error(self, tmp_path, monkeypatch, capsys):
+        """Misspelled file path on binary add reports a clear error instead of raw fromhex."""
+        img = WzImage.new("bms")
+        img.add("x", 1)
+        img_path = tmp_path / "a.img"
+        img.save(str(img_path))
+
+        code, _, err = _run_cli(
+            ["add", str(img_path), "snd", "nonexistent_audio.mp3", "-t", "sound"],
+            monkeypatch,
+            capsys,
+        )
+        assert code != 0
+        assert "Not an existing file or valid hex string" in err

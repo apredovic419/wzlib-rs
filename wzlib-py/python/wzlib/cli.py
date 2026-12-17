@@ -94,17 +94,16 @@ def _split_wz_path(node_path: str):
     image segment is identified by the rightmost component ending in ".img".
     Falls back to "first slash" if no such segment exists.
     """
-    parts = node_path.split("/")
+    parts = [p for p in node_path.split("/") if p]
     last_img = -1
     for i, p in enumerate(parts):
         if p.endswith(".img"):
             last_img = i
     if last_img >= 0:
         return "/".join(parts[:last_img + 1]), "/".join(parts[last_img + 1:])
-    if "/" in node_path:
-        head, _, tail = node_path.partition("/")
-        return head, tail
-    return node_path, ""
+    if len(parts) > 1:
+        return parts[0], "/".join(parts[1:])
+    return (parts[0] if parts else ""), ""
 
 
 def _resolve_path(archive, img, node_path: str):
@@ -201,7 +200,12 @@ def _parse_bytes_input(value, allow_empty: bool = False):
         if os.path.isfile(value):
             with open(value, "rb") as f:
                 return f.read()
-        return bytes.fromhex(value)
+        try:
+            return bytes.fromhex(value)
+        except ValueError:
+            raise ValueError(
+                f"Not an existing file or valid hex string: {value!r}"
+            ) from None
     raise ValueError(f"Expected file path, hex string, or bytes; got {type(value).__name__}")
 
 

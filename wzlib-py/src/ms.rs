@@ -449,6 +449,7 @@ impl PyMsFile {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let before = guard.entry_order.len();
         guard.entry_order.retain(|n| n != name);
+        guard.entry_index.remove(name);
         guard.entry_overrides.remove(name);
         guard.image_cache.remove(name);
         Ok(guard.entry_order.len() < before)

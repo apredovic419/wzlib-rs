@@ -109,6 +109,12 @@ pub fn encode_canvas_bytes(
             "Canvas width and height must be positive",
         ));
     }
+    if i32::try_from(width).is_err() || i32::try_from(height).is_err() {
+        return Err(PyValueError::new_err(format!(
+            "Canvas dimensions {}x{} exceed i32::MAX",
+            width, height
+        )));
+    }
     let encoded = encode_pixels(rgba, width, height, format)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     compress_png_data(&encoded).map_err(|e| PyRuntimeError::new_err(e.to_string()))
@@ -116,19 +122,93 @@ pub fn encode_canvas_bytes(
 
 // ── Canvas decoding & cached _outlink shard resolution ───────────────
 
+// Bound open file descriptors well below macOS's default ulimit -n (256).
+const MAX_CACHED_SHARDS: usize = 32;
+
 struct CachedShard {
     len: u64,
     modified: Option<SystemTime>,
     archive: WzArchive<BufReader<File>>,
 }
 
-static SHARD_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<CachedShard>>>>> = OnceLock::new();
-
-fn shard_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<CachedShard>>>> {
-    SHARD_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct ShardCacheEntry {
+    shard: Arc<Mutex<CachedShard>>,
+    last_used: u64,
 }
 
-fn open_shard_archive(shard_path: &Path, iv_hint: [u8; 4]) -> PyResult<WzArchive<BufReader<File>>> {
+struct ShardCacheState {
+    clock: u64,
+    entries: HashMap<PathBuf, ShardCacheEntry>,
+}
+
+impl ShardCacheState {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get_if_fresh(
+        &mut self,
+        path: &Path,
+        len: u64,
+        modified: Option<SystemTime>,
+    ) -> Option<Arc<Mutex<CachedShard>>> {
+        let entry = self.entries.get_mut(path)?;
+        let fresh = entry
+            .shard
+            .lock()
+            .map(|g| g.len == len && g.modified == modified)
+            .unwrap_or(false);
+        if fresh {
+            self.clock = self.clock.wrapping_add(1);
+            entry.last_used = self.clock;
+            Some(Arc::clone(&entry.shard))
+        } else {
+            self.entries.remove(path);
+            None
+        }
+    }
+
+    fn insert(&mut self, path: PathBuf, shard: Arc<Mutex<CachedShard>>) {
+        if !self.entries.contains_key(&path) && self.entries.len() >= MAX_CACHED_SHARDS {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let ts = self.clock;
+        self.entries.insert(
+            path,
+            ShardCacheEntry {
+                shard,
+                last_used: ts,
+            },
+        );
+    }
+}
+
+static SHARD_CACHE: OnceLock<Mutex<ShardCacheState>> = OnceLock::new();
+
+fn shard_cache() -> &'static Mutex<ShardCacheState> {
+    SHARD_CACHE.get_or_init(|| Mutex::new(ShardCacheState::new()))
+}
+
+enum ShardOpenError {
+    Io(std::io::Error),
+    Parse(String),
+}
+
+fn open_shard_archive(
+    shard_path: &Path,
+    iv_hint: [u8; 4],
+) -> Result<WzArchive<BufReader<File>>, ShardOpenError> {
     let candidates = [
         (WzMapleVersion::Bms, iv_hint),
         (WzMapleVersion::Gms, WzMapleVersion::Gms.iv()),
@@ -142,13 +222,18 @@ fn open_shard_archive(shard_path: &Path, iv_hint: [u8; 4]) -> PyResult<WzArchive
             continue;
         }
         tried.push(iv);
-        let file = File::open(shard_path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let file = File::open(shard_path).map_err(ShardOpenError::Io)?;
         match WzArchive::open_with_iv(BufReader::new(file), mv, iv, None) {
             Ok(archive) => return Ok(archive),
+            Err(wzlib_rs::wz::error::WzError::Io(e))
+                if e.kind() != std::io::ErrorKind::UnexpectedEof =>
+            {
+                return Err(ShardOpenError::Io(e))
+            }
             Err(e) => last_err = Some(e),
         }
     }
-    Err(PyRuntimeError::new_err(format!(
+    Err(ShardOpenError::Parse(format!(
         "Failed to open canvas shard '{}': {}",
         shard_path.display(),
         last_err
@@ -157,24 +242,22 @@ fn open_shard_archive(shard_path: &Path, iv_hint: [u8; 4]) -> PyResult<WzArchive
     )))
 }
 
-fn get_or_open_shard(shard_path: &Path, iv_hint: [u8; 4]) -> PyResult<Arc<Mutex<CachedShard>>> {
-    let meta = std::fs::metadata(shard_path).map_err(|e| PyIOError::new_err(e.to_string()))?;
-    let len = meta.len();
-    let modified = meta.modified().ok();
-
-    let cache = shard_cache()
-        .lock()
-        .map_err(|_| PyRuntimeError::new_err("internal shard cache lock poisoned"))?;
-    if let Some(existing) = cache.get(shard_path) {
-        if let Ok(guard) = existing.lock() {
-            if guard.len == len && guard.modified == modified {
-                return Ok(Arc::clone(existing));
-            }
+fn get_or_open_shard(
+    shard_path: &Path,
+    len: u64,
+    modified: Option<SystemTime>,
+    iv_hint: [u8; 4],
+) -> Result<Arc<Mutex<CachedShard>>, ShardOpenError> {
+    {
+        let mut cache = shard_cache()
+            .lock()
+            .map_err(|_| ShardOpenError::Parse("internal shard cache lock poisoned".into()))?;
+        if let Some(existing) = cache.get_if_fresh(shard_path, len, modified) {
+            return Ok(existing);
         }
     }
 
     // Open outside global cache lock so other threads are not blocked on I/O.
-    drop(cache);
     let archive = open_shard_archive(shard_path, iv_hint)?;
     let entry = Arc::new(Mutex::new(CachedShard {
         len,
@@ -184,7 +267,7 @@ fn get_or_open_shard(shard_path: &Path, iv_hint: [u8; 4]) -> PyResult<Arc<Mutex<
 
     let mut cache = shard_cache()
         .lock()
-        .map_err(|_| PyRuntimeError::new_err("internal shard cache lock poisoned"))?;
+        .map_err(|_| ShardOpenError::Parse("internal shard cache lock poisoned".into()))?;
     cache.insert(shard_path.to_path_buf(), Arc::clone(&entry));
     Ok(entry)
 }
@@ -236,15 +319,35 @@ pub fn resolve_canvas_outlink(
         .ok_or_else(|| PyRuntimeError::new_err("Cannot determine parent dir of WZ file"))?
         .join("_Canvas");
 
-    for i in 0..=99u32 {
-        let shard_path = canvas_dir.join(format!("_Canvas_{:03}.wz", i));
-        if !shard_path.exists() {
-            break;
-        }
+    let mut last_parse_err: Option<String> = None;
 
-        let shard_arc = match get_or_open_shard(&shard_path, iv) {
+    for i in 0..1000u32 {
+        let shard_path = canvas_dir.join(format!("_Canvas_{:03}.wz", i));
+        let meta = match std::fs::metadata(&shard_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(PyIOError::new_err(format!(
+                    "{}: {}",
+                    shard_path.display(),
+                    e
+                )))
+            }
+        };
+
+        let shard_arc = match get_or_open_shard(&shard_path, meta.len(), meta.modified().ok(), iv) {
             Ok(s) => s,
-            Err(_) => continue,
+            Err(ShardOpenError::Io(e)) => {
+                return Err(PyIOError::new_err(format!(
+                    "{}: {}",
+                    shard_path.display(),
+                    e
+                )))
+            }
+            Err(ShardOpenError::Parse(msg)) => {
+                last_parse_err = Some(msg);
+                continue;
+            }
         };
         let mut shard = shard_arc
             .lock()
@@ -280,11 +383,19 @@ pub fn resolve_canvas_outlink(
         };
     }
 
-    Err(PyRuntimeError::new_err(format!(
-        "Could not find '{}' in canvas shards under '{}'",
-        img_name,
-        canvas_dir.display()
-    )))
+    match last_parse_err {
+        Some(err) => Err(PyRuntimeError::new_err(format!(
+            "Could not find '{}' in canvas shards under '{}' (last shard error: {})",
+            img_name,
+            canvas_dir.display(),
+            err
+        ))),
+        None => Err(PyRuntimeError::new_err(format!(
+            "Could not find '{}' in canvas shards under '{}'",
+            img_name,
+            canvas_dir.display()
+        ))),
+    }
 }
 
 pub fn decode_canvas_property(

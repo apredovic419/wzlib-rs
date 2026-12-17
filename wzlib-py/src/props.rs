@@ -2,7 +2,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 
 use wzlib_rs::wz::mcv::parse_mcv_header;
 use wzlib_rs::wz::properties::{
@@ -134,12 +134,29 @@ pub fn upsert_child(
     }
 }
 
+pub fn validate_child_for_parent(parent: &WzProperty, child: &WzProperty) -> PyResult<()> {
+    if matches!(child, WzProperty::Lua(_)) {
+        return Err(PyValueError::new_err(
+            "Lua property can only exist as the sole root property of a WzImage, not inside a container node",
+        ));
+    }
+    if matches!(parent, WzProperty::Convex { .. }) && !matches!(child, WzProperty::Vector { .. }) {
+        return Err(PyValueError::new_err(format!(
+            "Convex container only accepts Vector children, got {}",
+            prop_type_name(child)
+        )));
+    }
+    Ok(())
+}
+
 /// Insert or replace `prop` at `parts` under `children`, returning the index path along `parts`.
 pub fn set_property_at_path(
     children: &mut Vec<(String, WzProperty)>,
     parts: &[&str],
     prop: WzProperty,
     create_parents: bool,
+    initial_inside_container: bool,
+    initial_parent_is_convex: bool,
 ) -> PyResult<Vec<usize>> {
     let (&leaf, parents) = parts
         .split_last()
@@ -147,11 +164,18 @@ pub fn set_property_at_path(
 
     let mut cur = children;
     let mut hints = Vec::with_capacity(parts.len());
+    let mut inside_container = initial_inside_container;
+    let mut parent_is_convex = initial_parent_is_convex;
 
     for (i, &seg) in parents.iter().enumerate() {
         let idx = match cur.iter().position(|(n, _)| n == seg) {
             Some(idx) => idx,
             None if create_parents => {
+                if parent_is_convex {
+                    return Err(PyValueError::new_err(
+                        "Convex container only accepts Vector children, got SubProperty",
+                    ));
+                }
                 cur.push((
                     seg.to_string(),
                     WzProperty::SubProperty {
@@ -169,6 +193,8 @@ pub fn set_property_at_path(
         };
         hints.push(idx);
         let type_name = prop_type_name(&cur[idx].1);
+        parent_is_convex = matches!(cur[idx].1, WzProperty::Convex { .. });
+        inside_container = true;
         cur = cur[idx].1.children_mut().ok_or_else(|| {
             PyValueError::new_err(format!(
                 "'{}' is a leaf node ({}), cannot add children",
@@ -176,6 +202,18 @@ pub fn set_property_at_path(
                 type_name
             ))
         })?;
+    }
+
+    if inside_container && matches!(prop, WzProperty::Lua(_)) {
+        return Err(PyValueError::new_err(
+            "Lua property can only exist as the sole root property of a WzImage, not inside a container node",
+        ));
+    }
+    if parent_is_convex && !matches!(prop, WzProperty::Vector { .. }) {
+        return Err(PyValueError::new_err(format!(
+            "Convex container only accepts Vector children, got {}",
+            prop_type_name(&prop)
+        )));
     }
 
     let leaf_idx = upsert_child(cur, leaf, prop);
@@ -550,9 +588,48 @@ pub fn make_video_property(data: Vec<u8>, video_type: u8) -> WzProperty {
     }))
 }
 
+// Reject Python lists/tuples of ints (which PyO3's `extract::<Vec<u8>>()` would accept).
+pub fn extract_strict_bytes(value: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
+    if let Ok(b) = value.cast::<PyBytes>() {
+        Some(b.as_bytes().to_vec())
+    } else if let Ok(b) = value.cast::<PyByteArray>() {
+        Some(b.to_vec())
+    } else {
+        None
+    }
+}
+
+pub fn extract_convex_points(value: &Bound<'_, PyAny>) -> PyResult<Vec<(String, WzProperty)>> {
+    if value.is_instance_of::<PyString>()
+        || value.is_instance_of::<PyBytes>()
+        || value.is_instance_of::<PyByteArray>()
+        || value.is_instance_of::<PyDict>()
+    {
+        return Err(PyValueError::new_err(
+            "'convex' requires an iterable of (x, y) points, not str/bytes/dict",
+        ));
+    }
+    let mut points = Vec::new();
+    for (i, item) in value.try_iter()?.enumerate() {
+        let (x, y) = extract_vector_xy(&item?)?;
+        points.push((i.to_string(), WzProperty::Vector { x, y }));
+    }
+    Ok(points)
+}
+
 pub fn extract_vector_xy(value: &Bound<'_, PyAny>) -> PyResult<(i32, i32)> {
     if let Ok((x, y)) = value.extract::<(i32, i32)>() {
         return Ok((x, y));
+    }
+    if let Ok(list) = value.cast::<PyList>() {
+        if list.len() == 2 {
+            if let (Ok(x), Ok(y)) = (
+                list.get_item(0)?.extract::<i32>(),
+                list.get_item(1)?.extract::<i32>(),
+            ) {
+                return Ok((x, y));
+            }
+        }
     }
     if let Ok(dict) = value.cast::<PyDict>() {
         let x: i32 = dict
@@ -584,6 +661,21 @@ pub fn extract_vector_xy(value: &Bound<'_, PyAny>) -> PyResult<(i32, i32)> {
     ))
 }
 
+fn dict_to_subproperty(dict: &Bound<'_, PyDict>) -> PyResult<WzProperty> {
+    let mut properties = Vec::with_capacity(dict.len());
+    for (k, v) in dict.iter() {
+        let key: String = k.extract()?;
+        let child = py_value_to_property(&v)?;
+        if matches!(child, WzProperty::Lua(_)) {
+            return Err(PyValueError::new_err(
+                "Lua property can only exist as the sole root property of a WzImage, not inside a SubProperty dict",
+            ));
+        }
+        properties.push((key, child));
+    }
+    Ok(WzProperty::SubProperty { properties })
+}
+
 pub fn py_value_to_property(value: &Bound<'_, PyAny>) -> PyResult<WzProperty> {
     if value.is_none() {
         return Ok(WzProperty::Null);
@@ -600,15 +692,10 @@ pub fn py_value_to_property(value: &Bound<'_, PyAny>) -> PyResult<WzProperty> {
         Ok(WzProperty::Float(v as f32))
     } else if let Ok(v) = value.extract::<String>() {
         Ok(WzProperty::String(v))
-    } else if let Ok(v) = value.extract::<Vec<u8>>() {
+    } else if let Some(v) = extract_strict_bytes(value) {
         Ok(WzProperty::Lua(Box::new(BlobData::Loaded(v))))
     } else if let Ok(dict) = value.cast::<PyDict>() {
-        let mut properties = Vec::with_capacity(dict.len());
-        for (k, v) in dict.iter() {
-            let key: String = k.extract()?;
-            properties.push((key, py_value_to_property(&v)?));
-        }
-        Ok(WzProperty::SubProperty { properties })
+        dict_to_subproperty(dict)
     } else {
         Err(PyValueError::new_err(
             "value must be None, int, float, str, bytes, or dict",
@@ -682,9 +769,8 @@ pub fn py_value_to_typed_property(
             Ok(WzProperty::Uol(v))
         }
         "lua" | "bytes" => {
-            let v = req("lua")?
-                .extract::<Vec<u8>>()
-                .map_err(|_| PyValueError::new_err("'lua' requires a bytes value"))?;
+            let v = extract_strict_bytes(req("lua")?)
+                .ok_or_else(|| PyValueError::new_err("'lua' requires a bytes value"))?;
             Ok(WzProperty::Lua(Box::new(BlobData::Loaded(v))))
         }
         "vector" | "vec" => {
@@ -701,28 +787,20 @@ pub fn py_value_to_typed_property(
                         "'subproperty' accepts None or a dict of child properties",
                     )
                 })?;
-                let mut properties = Vec::with_capacity(dict.len());
-                for (k, child) in dict.iter() {
-                    let key: String = k.extract()?;
-                    properties.push((key, py_value_to_property(&child)?));
-                }
-                Ok(WzProperty::SubProperty { properties })
+                dict_to_subproperty(dict)
             }
         },
         "convex" => {
-            let mut points = Vec::new();
-            if let Some(v) = val {
-                for (i, item) in v.try_iter()?.enumerate() {
-                    let (x, y) = extract_vector_xy(&item?)?;
-                    points.push((i.to_string(), WzProperty::Vector { x, y }));
-                }
-            }
+            let points = match val {
+                Some(v) => extract_convex_points(v)?,
+                None => Vec::new(),
+            };
             Ok(WzProperty::Convex { points })
         }
         "canvas" => match val {
             None => make_canvas_property(&[0, 0, 0, 0], 1, 1, 2),
             Some(v) => {
-                if let Ok(png_bytes) = v.extract::<Vec<u8>>() {
+                if let Some(png_bytes) = extract_strict_bytes(v) {
                     return make_canvas_from_png(&png_bytes, 2);
                 }
                 if let Ok((rgba, w, h, fmt)) = v.extract::<(Vec<u8>, u32, u32, u32)>() {
@@ -737,15 +815,16 @@ pub fn py_value_to_typed_property(
                         _ => 2,
                     };
                     if let Some(png) = dict.get_item("png")? {
-                        let png_bytes: Vec<u8> = png.extract()?;
+                        let png_bytes = extract_strict_bytes(&png).ok_or_else(|| {
+                            PyValueError::new_err("Canvas dict 'png' must be bytes")
+                        })?;
                         return make_canvas_from_png(&png_bytes, fmt);
                     }
-                    let rgba: Vec<u8> = dict
-                        .get_item("rgba")?
-                        .ok_or_else(|| {
-                            PyValueError::new_err("Canvas dict requires 'rgba' or 'png'")
-                        })?
-                        .extract()?;
+                    let rgba_obj = dict.get_item("rgba")?.ok_or_else(|| {
+                        PyValueError::new_err("Canvas dict requires 'rgba' or 'png'")
+                    })?;
+                    let rgba = extract_strict_bytes(&rgba_obj)
+                        .ok_or_else(|| PyValueError::new_err("Canvas dict 'rgba' must be bytes"))?;
                     let w: u32 = dict
                         .get_item("width")?
                         .ok_or_else(|| PyValueError::new_err("Canvas dict missing 'width'"))?
@@ -764,7 +843,7 @@ pub fn py_value_to_typed_property(
         "sound" => match val {
             None => Ok(make_sound_property(Vec::new(), 0, None)),
             Some(v) => {
-                if let Ok(data) = v.extract::<Vec<u8>>() {
+                if let Some(data) = extract_strict_bytes(v) {
                     return Ok(make_sound_property(data, 0, None));
                 }
                 if let Ok((data, duration_ms, header)) = v.extract::<(Vec<u8>, i32, Vec<u8>)>() {
@@ -774,16 +853,22 @@ pub fn py_value_to_typed_property(
                     return Ok(make_sound_property(data, duration_ms, None));
                 }
                 if let Ok(dict) = v.cast::<PyDict>() {
-                    let data: Vec<u8> = match dict.get_item("data")? {
-                        Some(d) if !d.is_none() => d.extract()?,
+                    let data = match dict.get_item("data")? {
+                        Some(d) if !d.is_none() => extract_strict_bytes(&d).ok_or_else(|| {
+                            PyValueError::new_err("Sound dict 'data' must be bytes")
+                        })?,
                         _ => Vec::new(),
                     };
                     let duration_ms: i32 = match dict.get_item("duration_ms")? {
                         Some(d) if !d.is_none() => d.extract()?,
                         _ => 0,
                     };
-                    let header: Option<Vec<u8>> = match dict.get_item("header")? {
-                        Some(h) if !h.is_none() => Some(h.extract()?),
+                    let header = match dict.get_item("header")? {
+                        Some(h) if !h.is_none() => {
+                            Some(extract_strict_bytes(&h).ok_or_else(|| {
+                                PyValueError::new_err("Sound dict 'header' must be bytes")
+                            })?)
+                        }
                         _ => None,
                     };
                     return Ok(make_sound_property(data, duration_ms, header));
@@ -796,15 +881,17 @@ pub fn py_value_to_typed_property(
         "rawdata" | "raw" => match val {
             None => Ok(make_raw_data_property(Vec::new(), 1)),
             Some(v) => {
-                if let Ok(data) = v.extract::<Vec<u8>>() {
+                if let Some(data) = extract_strict_bytes(v) {
                     return Ok(make_raw_data_property(data, 1));
                 }
                 if let Ok((data, raw_type)) = v.extract::<(Vec<u8>, u8)>() {
                     return Ok(make_raw_data_property(data, raw_type));
                 }
                 if let Ok(dict) = v.cast::<PyDict>() {
-                    let data: Vec<u8> = match dict.get_item("data")? {
-                        Some(d) if !d.is_none() => d.extract()?,
+                    let data = match dict.get_item("data")? {
+                        Some(d) if !d.is_none() => extract_strict_bytes(&d).ok_or_else(|| {
+                            PyValueError::new_err("RawData dict 'data' must be bytes")
+                        })?,
                         _ => Vec::new(),
                     };
                     let raw_type: u8 = match dict.get_item("raw_type")? {
@@ -821,15 +908,17 @@ pub fn py_value_to_typed_property(
         "video" => match val {
             None => Ok(make_video_property(Vec::new(), 0)),
             Some(v) => {
-                if let Ok(data) = v.extract::<Vec<u8>>() {
+                if let Some(data) = extract_strict_bytes(v) {
                     return Ok(make_video_property(data, 0));
                 }
                 if let Ok((data, video_type)) = v.extract::<(Vec<u8>, u8)>() {
                     return Ok(make_video_property(data, video_type));
                 }
                 if let Ok(dict) = v.cast::<PyDict>() {
-                    let data: Vec<u8> = match dict.get_item("data")? {
-                        Some(d) if !d.is_none() => d.extract()?,
+                    let data = match dict.get_item("data")? {
+                        Some(d) if !d.is_none() => extract_strict_bytes(&d).ok_or_else(|| {
+                            PyValueError::new_err("Video dict 'data' must be bytes")
+                        })?,
                         _ => Vec::new(),
                     };
                     let video_type: u8 = match dict.get_item("video_type")? {

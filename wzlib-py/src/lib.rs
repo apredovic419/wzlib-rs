@@ -4,6 +4,7 @@ mod canvas;
 mod ms;
 mod props;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -33,10 +34,11 @@ use crate::canvas::{
 };
 use crate::ms::{build_ms_file, parse_ms_file, PyMsFile};
 use crate::props::{
-    extract_vector_xy, get_prop_hinted, get_prop_hinted_mut, json_string, make_canvas_from_png,
-    make_canvas_property, make_raw_data_property, make_sound_property, make_video_property,
-    path_parts, prop_to_json, prop_to_json_b64, prop_to_tree, prop_type_name, py_value_to_property,
-    py_value_to_typed_property, resolve_path_with_hints, set_property_at_path, upsert_child,
+    extract_convex_points, extract_vector_xy, get_prop_hinted, get_prop_hinted_mut, json_string,
+    make_canvas_from_png, make_canvas_property, make_raw_data_property, make_sound_property,
+    make_video_property, path_parts, prop_to_json, prop_to_json_b64, prop_to_tree, prop_type_name,
+    py_value_to_property, py_value_to_typed_property, resolve_path_with_hints,
+    set_property_at_path, upsert_child, validate_child_for_parent,
 };
 
 // ── Version & IV helpers ─────────────────────────────────────────────
@@ -272,7 +274,7 @@ fn read_img_path_from_file(
 }
 
 fn read_img_path_from_bytes(
-    data: Vec<u8>,
+    data: &[u8],
     prop_path: &str,
     version: &str,
 ) -> PyResult<Option<WzNode>> {
@@ -281,7 +283,7 @@ fn read_img_path_from_bytes(
         return Err(PyValueError::new_err("prop_path must not be empty"));
     }
     let iv_hint = version_to_iv_hint(version)?;
-    let (prop_opt, detected_iv) = rs_parse_img_path_lazy(Arc::from(data), &parts, iv_hint)
+    let (prop_opt, detected_iv) = rs_parse_img_path_lazy(Arc::<[u8]>::from(data), &parts, iv_hint)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     Ok(prop_opt.map(|prop| WzNode::from_partial_prop(&parts, prop, detected_iv, None)))
 }
@@ -435,6 +437,7 @@ impl WzNode {
         let mut root = self.root.write().map_err(|_| lock_err())?;
         let node = get_prop_hinted_mut(&mut root, &self.path, &self.index_hint)
             .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        validate_child_for_parent(node, &prop)?;
         let type_name = prop_type_name(node);
         let children = node.children_mut().ok_or_else(|| {
             PyValueError::new_err(format!(
@@ -710,6 +713,7 @@ impl WzNode {
         let mut root = self.root.write().map_err(|_| lock_err())?;
         let node = get_prop_hinted_mut(&mut root, &self.path, &self.index_hint)
             .ok_or_else(|| PyKeyError::new_err(self.full_path()))?;
+        let is_convex = matches!(node, WzProperty::Convex { .. });
         let type_name = prop_type_name(node);
         let children = node.children_mut().ok_or_else(|| {
             PyValueError::new_err(format!(
@@ -718,7 +722,8 @@ impl WzNode {
                 type_name
             ))
         })?;
-        let rel_hints = set_property_at_path(children, &parts, new_prop, create_parents)?;
+        let rel_hints =
+            set_property_at_path(children, &parts, new_prop, create_parents, true, is_convex)?;
         let mut new_path = self.path.clone();
         new_path.extend(parts.into_iter().map(str::to_string));
         let mut new_hint = self.index_hint.clone();
@@ -784,13 +789,11 @@ impl WzNode {
 
     /// Add or replace a Convex container (optionally initialized with `(x, y)` points).
     #[pyo3(signature = (name, points = None))]
-    fn add_convex(&self, name: &str, points: Option<Vec<(i32, i32)>>) -> PyResult<WzNode> {
-        let pts = points
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-            .map(|(i, (x, y))| (i.to_string(), WzProperty::Vector { x, y }))
-            .collect();
+    fn add_convex(&self, name: &str, points: Option<&Bound<'_, PyAny>>) -> PyResult<WzNode> {
+        let pts = match points.filter(|v| !v.is_none()) {
+            Some(v) => extract_convex_points(v)?,
+            None => Vec::new(),
+        };
         self.insert_child_prop(name, WzProperty::Convex { points: pts })
     }
 
@@ -1218,7 +1221,7 @@ impl WzImage {
     #[pyo3(signature = (data, version = "auto"))]
     fn from_bytes(data: &[u8], version: &str) -> PyResult<Self> {
         let iv_hint = version_to_iv_hint(version)?;
-        let arc: Arc<[u8]> = Arc::from(data.to_vec());
+        let arc: Arc<[u8]> = Arc::from(data);
         let parsed =
             parse_img_lazy(arc, iv_hint).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self {
@@ -1256,7 +1259,7 @@ impl WzImage {
     #[staticmethod]
     #[pyo3(signature = (data, prop_path, version = "auto"))]
     fn parse_path_lazy(data: &[u8], prop_path: &str, version: &str) -> PyResult<Option<WzNode>> {
-        read_img_path_from_bytes(data.to_vec(), prop_path, version)
+        read_img_path_from_bytes(data, prop_path, version)
     }
 
     /// Get a node by slash-separated path, e.g. "info/hp". Returns None if not found.
@@ -1373,7 +1376,8 @@ impl WzImage {
             },
         };
         let mut root = self.props.write().map_err(|_| lock_err())?;
-        let hints = set_property_at_path(&mut root, &parts, new_prop, create_parents)?;
+        let hints =
+            set_property_at_path(&mut root, &parts, new_prop, create_parents, false, false)?;
         Ok(WzNode {
             root: Arc::clone(&self.props),
             path: parts.into_iter().map(str::to_string).collect(),
@@ -1435,13 +1439,11 @@ impl WzImage {
 
     /// Add or replace a root Convex container (optionally initialized with `(x, y)` points).
     #[pyo3(signature = (name, points = None))]
-    fn add_convex(&self, name: &str, points: Option<Vec<(i32, i32)>>) -> PyResult<WzNode> {
-        let pts = points
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-            .map(|(i, (x, y))| (i.to_string(), WzProperty::Vector { x, y }))
-            .collect();
+    fn add_convex(&self, name: &str, points: Option<&Bound<'_, PyAny>>) -> PyResult<WzNode> {
+        let pts = match points.filter(|v| !v.is_none()) {
+            Some(v) => extract_convex_points(v)?,
+            None => Vec::new(),
+        };
         self.insert_root_prop(name, WzProperty::Convex { points: pts })
     }
 
@@ -1596,6 +1598,23 @@ impl WzImage {
 
 // ── WzFile internals ─────────────────────────────────────────────────
 
+// Match WzArchive / WzDirectoryEntry's canonical `"Dir/Image.img"` keys so leading,
+// trailing, or repeated slashes share one cache entry and persist on `save()`.
+fn normalize_image_name(name: &str) -> Cow<'_, str> {
+    let trimmed = name.trim_matches('/');
+    if !trimmed.contains("//") {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(
+            trimmed
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    }
+}
+
 struct CachedImage {
     props: Arc<RwLock<Vec<(String, WzProperty)>>>,
     iv: [u8; 4],
@@ -1709,10 +1728,11 @@ impl PyWzFile {
 
     /// Read an image's raw on-disk bytes via O(1) index lookup + seek (no parsing).
     fn get_image_bytes<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyBytes>> {
+        let norm = normalize_image_name(name);
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let bytes = guard
             .archive
-            .read_image_bytes(name)
+            .read_image_bytes(norm.as_ref())
             .map_err(map_archive_err)?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -1733,8 +1753,9 @@ impl PyWzFile {
         if parts.is_empty() {
             return Err(PyValueError::new_err("prop_path must not be empty"));
         }
+        let norm = normalize_image_name(name);
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        if let Some(cached) = guard.image_cache.get(name) {
+        if let Some(cached) = guard.image_cache.get(norm.as_ref()) {
             let root = cached.props.read().map_err(|_| lock_err())?;
             if let Some(hints) = resolve_path_with_hints(&root, &parts) {
                 return Ok(Some(WzNode {
@@ -1752,7 +1773,7 @@ impl PyWzFile {
         let file_path = Arc::clone(&guard.file_path);
         let (prop_opt, detected_iv) = guard
             .archive
-            .parse_image_path(name, &parts)
+            .parse_image_path(norm.as_ref(), &parts)
             .map_err(map_archive_err)?;
         Ok(prop_opt
             .map(|prop| WzNode::from_partial_prop(&parts, prop, detected_iv, Some(file_path))))
@@ -1760,14 +1781,15 @@ impl PyWzFile {
 
     /// List root property names of an image inside this archive without parsing values.
     fn image_root_keys(&self, name: &str) -> PyResult<Vec<String>> {
+        let norm = normalize_image_name(name);
         let guard = self.inner.lock().map_err(|_| lock_err())?;
-        if let Some(cached) = guard.image_cache.get(name) {
+        if let Some(cached) = guard.image_cache.get(norm.as_ref()) {
             let root = cached.props.read().map_err(|_| lock_err())?;
             return Ok(root.iter().map(|(n, _)| n.clone()).collect());
         }
         let entry = guard
             .archive
-            .find_image(name)
+            .find_image(norm.as_ref())
             .ok_or_else(|| PyKeyError::new_err(format!("Image not found: '{}'", name)))?;
         let offset = entry.offset;
         let iv = entry.iv.unwrap_or(guard.archive.iv());
@@ -1790,7 +1812,8 @@ impl PyWzFile {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         match name {
             Some(n) => {
-                guard.image_cache.remove(n);
+                let norm = normalize_image_name(n);
+                guard.image_cache.remove(norm.as_ref());
             }
             None => {
                 guard.image_cache.clear();
@@ -1801,16 +1824,17 @@ impl PyWzFile {
 
     /// Write an image's raw on-disk bytes directly to `output_path` via seek read.
     fn dump_image_raw(&self, name: &str, output_path: &str) -> PyResult<u64> {
+        let norm = normalize_image_name(name);
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let bytes = guard
             .archive
-            .read_image_bytes(name)
+            .read_image_bytes(norm.as_ref())
             .map_err(map_archive_err)?;
         std::fs::write(output_path, &bytes).map_err(|e| PyIOError::new_err(e.to_string()))?;
         Ok(bytes.len() as u64)
     }
 
-    /// Serialize the entire WZ file to bytes (unmodified images are copied verbatim).
+    /// Serialize the entire WZ file to bytes (unloaded images are copied verbatim; loaded images are re-serialized).
     fn build<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         Ok(PyBytes::new(py, &self.build_bytes_internal()?))
     }
@@ -1874,12 +1898,13 @@ impl PyWzFile {
     }
 
     fn __contains__(&self, name: &str) -> PyResult<bool> {
+        let norm = normalize_image_name(name);
         Ok(self
             .inner
             .lock()
             .map_err(|_| lock_err())?
             .archive
-            .find_image(name)
+            .find_image(norm.as_ref())
             .is_some())
     }
 
@@ -1897,9 +1922,10 @@ impl PyWzFile {
 
 impl PyWzFile {
     fn load_image_cached(&self, name: &str) -> PyResult<WzImage> {
+        let norm = normalize_image_name(name);
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
 
-        if let Some(cached) = guard.image_cache.get(name) {
+        if let Some(cached) = guard.image_cache.get(norm.as_ref()) {
             return Ok(WzImage {
                 props: Arc::clone(&cached.props),
                 iv: cached.iv,
@@ -1909,12 +1935,12 @@ impl PyWzFile {
 
         let iv_hint = guard
             .archive
-            .find_image(name)
+            .find_image(norm.as_ref())
             .and_then(|e| e.iv)
             .unwrap_or_else(|| guard.archive.iv());
         let raw = guard
             .archive
-            .read_image_bytes(name)
+            .read_image_bytes(norm.as_ref())
             .map_err(map_archive_err)?;
         let file_path = Arc::clone(&guard.file_path);
 
@@ -1928,7 +1954,7 @@ impl PyWzFile {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let cached = guard
             .image_cache
-            .entry(name.to_string())
+            .entry(norm.into_owned())
             .or_insert_with(|| CachedImage {
                 props: Arc::clone(&props_arc),
                 iv: parsed.detected_iv,
@@ -1979,10 +2005,11 @@ fn parse_img_path_lazy(
     version: &str,
 ) -> PyResult<Option<WzNode>> {
     if let Ok(b) = source.cast::<PyBytes>() {
-        return read_img_path_from_bytes(b.as_bytes().to_vec(), path, version);
+        return read_img_path_from_bytes(b.as_bytes(), path, version);
     }
     if let Ok(b) = source.cast::<PyByteArray>() {
-        return read_img_path_from_bytes(b.to_vec(), path, version);
+        let raw = b.to_vec();
+        return read_img_path_from_bytes(&raw, path, version);
     }
     if let Ok(file_path) = source.extract::<PathBuf>() {
         return read_img_path_from_file(&file_path, path, version);

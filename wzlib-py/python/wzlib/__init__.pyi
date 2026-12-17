@@ -54,7 +54,10 @@ class WzNode:
     def get(self, name: str) -> Optional[WzNode]: ...
     def resolve_uol(self) -> Optional[WzNode]: ...
 
-    def set(self, value: int | float | str | tuple[int, int] | dict[str, int]) -> None: ...
+    def set(
+        self,
+        value: int | float | str | tuple[int, int] | list[int] | dict[str, int],
+    ) -> None: ...
     def add(self, name: str, value: Any) -> None: ...
     def add_typed(self, name: str, type_hint: str, value: Any = None) -> None: ...
     def set_property(
@@ -77,7 +80,11 @@ class WzNode:
         self, name: str, png_bytes: bytes, format: int = 2
     ) -> WzNode: ...
     def add_convex(
-        self, name: str, points: Optional[Sequence[tuple[int, int]]] = None
+        self,
+        name: str,
+        points: Optional[
+            Sequence[tuple[int, int] | list[int] | dict[str, int] | str]
+        ] = None,
     ) -> WzNode: ...
     def add_sound(
         self,
@@ -181,7 +188,11 @@ class WzImage:
         self, name: str, png_bytes: bytes, format: int = 2
     ) -> WzNode: ...
     def add_convex(
-        self, name: str, points: Optional[Sequence[tuple[int, int]]] = None
+        self,
+        name: str,
+        points: Optional[
+            Sequence[tuple[int, int] | list[int] | dict[str, int] | str]
+        ] = None,
     ) -> WzNode: ...
     def add_sound(
         self,
