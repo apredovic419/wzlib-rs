@@ -8,7 +8,8 @@ mod wasm_api;
 #[cfg(feature = "write")]
 pub use image::encode::{compress_png_data, encode_pixels};
 pub use image::{
-    decode_canvas_pixels, decode_pixels, decompress_png_data, decompress_png_data_with_hint,
+    decode_canvas_auto, decode_canvas_pixels, decode_pixels, decompress_png_data,
+    decompress_png_data_with_hint, DecodeOptions,
 };
 pub use wz::binary_reader::WzBinaryReader;
 #[cfg(feature = "write")]
@@ -21,11 +22,15 @@ pub use wz::file::{
 #[cfg(feature = "write")]
 pub use wz::file::{save_hotfix_data_wz, save_hotfix_data_wz_with_user_key};
 pub use wz::header::WzHeader;
-pub use wz::image::parse_image as parse_wz_image;
-pub use wz::image::parse_image_lazy as parse_wz_image_lazy;
-pub use wz::image::parse_image_path as parse_wz_image_path;
-pub use wz::image::parse_image_path_lazy as parse_wz_image_path_lazy;
-pub use wz::image::parse_image_root_keys as parse_wz_image_root_keys;
+pub use wz::image::{
+    detect_image_iv, parse_image as parse_wz_image, parse_image_lazy as parse_wz_image_lazy,
+    parse_image_path as parse_wz_image_path, parse_image_path_lazy as parse_wz_image_path_lazy,
+    parse_image_root_index as parse_wz_image_root_index,
+    parse_image_root_keys as parse_wz_image_root_keys,
+    parse_image_value_at as parse_wz_image_value_at,
+    parse_image_value_at_lazy as parse_wz_image_value_at_lazy, parse_img_bytes, parse_img_lazy,
+    parse_img_path_lazy, parse_img_root_index, parse_img_root_keys, ParsedImage, RootEntryIndex,
+};
 pub use wz::keys::WzKey;
 pub use wz::list_file::{
     parse_list_file, parse_list_file_with_iv, parse_list_file_with_iv_and_user_key,

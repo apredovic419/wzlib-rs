@@ -323,17 +323,8 @@ fn find_property<'a>(
 fn decode_canvas(prop: &WzProperty, iv: &[u8; 4]) -> Result<Vec<u8>, JsError> {
     match prop {
         WzProperty::Canvas(c) => {
-            let wz_key = crypto::aes_encryption::generate_wz_key(iv, 0x10000, None);
-            let raw = image::decompress_png_data(&c.png_data, Some(&wz_key))
-                .map_err(|e| JsError::new(&format!("Decompress failed: {}", e)))?;
-            let rgba = image::decode_canvas_pixels(
-                &raw,
-                c.width as u32,
-                c.height as u32,
-                c.scale,
-                c.format,
-            )
-            .map_err(|e| JsError::new(&format!("Pixel decode failed: {}", e)))?;
+            let rgba = image::decode_canvas_auto(c, image::DecodeOptions::with_iv(*iv))
+                .map_err(|e| JsError::new(&format!("Canvas decode failed: {}", e)))?;
             let mut result = Vec::with_capacity(8 + rgba.len());
             result.extend_from_slice(&(c.width as u32).to_le_bytes());
             result.extend_from_slice(&(c.height as u32).to_le_bytes());

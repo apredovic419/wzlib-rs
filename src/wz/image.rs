@@ -6,10 +6,12 @@
 //! - 0x1B: Offset-based new format
 //! - 0x01: Lua property
 
-use std::io::{Read, Seek};
+use std::io::{Cursor, Read, Seek};
+use std::sync::Arc;
 
 use super::binary_reader::WzBinaryReader;
 use super::error::{WzError, WzResult};
+use super::header::WzHeader;
 use super::keys::WzKey;
 use super::properties::{
     BlobData, CanvasProperty, RawDataProperty, SoundProperty, VideoProperty, WzProperty,
@@ -312,6 +314,139 @@ pub fn parse_image_root_keys<R: Read + Seek>(
         skip_property_value(reader)?;
     }
     Ok(keys)
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedImage {
+    pub properties: Vec<(String, WzProperty)>,
+    pub detected_iv: [u8; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootEntryIndex {
+    pub name: String,
+    pub value_offset: u64,
+    pub value_size: u64,
+}
+
+pub fn parse_image_root_index<R: Read + Seek>(
+    reader: &mut WzBinaryReader<R>,
+) -> WzResult<(u64, Vec<RootEntryIndex>)> {
+    let offset = locate_root_property_list(reader)?;
+    let count = reader.read_compressed_int()?;
+    if !(0..=super::MAX_PROPERTY_COUNT).contains(&count) {
+        return Err(WzError::Custom(format!(
+            "Invalid property count: {}",
+            count
+        )));
+    }
+    let mut entries = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = reader.read_string_block(offset)?;
+        let value_offset = reader.position()?;
+        skip_property_value(reader)?;
+        let value_end = reader.position()?;
+        entries.push(RootEntryIndex {
+            name,
+            value_offset,
+            value_size: value_end.saturating_sub(value_offset),
+        });
+    }
+    Ok((offset, entries))
+}
+
+pub fn parse_image_value_at<R: Read + Seek>(
+    reader: &mut WzBinaryReader<R>,
+    image_offset: u64,
+    value_offset: u64,
+) -> WzResult<Option<WzProperty>> {
+    reader.seek(value_offset)?;
+    let mut ctx = ParseCtx::new();
+    parse_property_value(reader, image_offset, &mut ctx)
+}
+
+pub fn parse_image_value_at_lazy<R: Read + Seek>(
+    reader: &mut WzBinaryReader<R>,
+    src: Arc<[u8]>,
+    image_offset: u64,
+    value_offset: u64,
+) -> WzResult<Option<WzProperty>> {
+    reader.lazy_src = Some(src);
+    let result = parse_image_value_at(reader, image_offset, value_offset);
+    reader.lazy_src = None;
+    result
+}
+
+/// Detect the 4-byte IV of a standalone `.img` buffer without parsing its tree.
+pub fn detect_image_iv(data: &[u8], iv_hint: Option<[u8; 4]>) -> WzResult<[u8; 4]> {
+    let iv = iv_hint.unwrap_or(WZ_GMSIV);
+    let mut reader =
+        WzBinaryReader::new(Cursor::new(data), iv, WzHeader::dummy(data.len() as u64), 0);
+    let header_byte = reader.read_u8()?;
+    match header_byte {
+        0x73 | 0x1B => {
+            locate_root_header(&mut reader, 0, header_byte)?;
+            Ok(reader.wz_key.iv())
+        }
+        0x01 => Ok(iv_hint.unwrap_or(WZ_BMSCLASSIC_IV)),
+        other => Err(WzError::InvalidImageHeader(other)),
+    }
+}
+
+pub fn parse_img_bytes(data: &[u8], iv_hint: Option<[u8; 4]>) -> WzResult<ParsedImage> {
+    let iv = iv_hint.unwrap_or(WZ_GMSIV);
+    let mut reader =
+        WzBinaryReader::new(Cursor::new(data), iv, WzHeader::dummy(data.len() as u64), 0);
+    let properties = parse_image(&mut reader)?;
+    Ok(ParsedImage {
+        properties,
+        detected_iv: reader.wz_key.iv(),
+    })
+}
+
+pub fn parse_img_lazy(data: Arc<[u8]>, iv_hint: Option<[u8; 4]>) -> WzResult<ParsedImage> {
+    let iv = iv_hint.unwrap_or(WZ_GMSIV);
+    let len = data.len() as u64;
+    let mut reader = WzBinaryReader::new(Cursor::new(&*data), iv, WzHeader::dummy(len), 0);
+    let properties = parse_image_lazy(&mut reader, Arc::clone(&data))?;
+    Ok(ParsedImage {
+        properties,
+        detected_iv: reader.wz_key.iv(),
+    })
+}
+
+pub fn parse_img_path_lazy(
+    data: Arc<[u8]>,
+    path: &[&str],
+    iv_hint: Option<[u8; 4]>,
+) -> WzResult<(Option<WzProperty>, [u8; 4])> {
+    let iv = iv_hint.unwrap_or(WZ_GMSIV);
+    let len = data.len() as u64;
+    let mut reader = WzBinaryReader::new(Cursor::new(&*data), iv, WzHeader::dummy(len), 0);
+    let prop = parse_image_path_lazy(&mut reader, Arc::clone(&data), path)?;
+    Ok((prop, reader.wz_key.iv()))
+}
+
+pub fn parse_img_root_keys(
+    data: &[u8],
+    iv_hint: Option<[u8; 4]>,
+) -> WzResult<(Vec<String>, [u8; 4])> {
+    let iv = iv_hint.unwrap_or(WZ_GMSIV);
+    let mut reader =
+        WzBinaryReader::new(Cursor::new(data), iv, WzHeader::dummy(data.len() as u64), 0);
+    let keys = parse_image_root_keys(&mut reader)?;
+    Ok((keys, reader.wz_key.iv()))
+}
+
+pub fn parse_img_root_index(
+    data: &[u8],
+    iv_hint: Option<[u8; 4]>,
+) -> WzResult<(u64, Vec<RootEntryIndex>, [u8; 4])> {
+    let iv = iv_hint.unwrap_or(WZ_GMSIV);
+    let mut reader =
+        WzBinaryReader::new(Cursor::new(data), iv, WzHeader::dummy(data.len() as u64), 0);
+    let (img_offset, entries) = parse_image_root_index(&mut reader)?;
+    Ok((img_offset, entries, reader.wz_key.iv()))
 }
 
 /// Walk one property list looking for `path[0]`. On a match: if it is the
@@ -1984,5 +2119,75 @@ mod tests {
         let found = parse_image_path(&mut reader, &["hp"]).unwrap().unwrap();
         assert_eq!(found.as_int(), Some(55));
         assert_eq!(reader.wz_key.iv(), WZ_GMSIV);
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn test_high_level_img_helpers_and_root_index() {
+        let tree = vec![
+            ("alpha".into(), WzProperty::Int(11)),
+            (
+                "beta".into(),
+                WzProperty::SubProperty {
+                    properties: vec![("inner".into(), WzProperty::String("hi".into()))],
+                },
+            ),
+            (
+                "gamma".into(),
+                WzProperty::Canvas(Box::new(CanvasProperty {
+                    width: 2,
+                    height: 2,
+                    format: WzPngFormat::Bgra8888,
+                    scale: 0,
+                    properties: vec![("origin".into(), WzProperty::Vector { x: 5, y: 6 })],
+                    png_data: vec![0xAA, 0xBB, 0xCC, 0xDD].into(),
+                })),
+            ),
+        ];
+        let mut writer = crate::wz::binary_writer::WzBinaryWriter::new(
+            Cursor::new(Vec::new()),
+            WZ_GMSIV,
+            dummy_header(0),
+        );
+        crate::wz::image_writer::write_image(&mut writer, &tree).unwrap();
+        let bytes = writer.into_inner().into_inner();
+
+        assert_eq!(detect_image_iv(&bytes, None).unwrap(), WZ_GMSIV);
+
+        let parsed = parse_img_bytes(&bytes, Some(WZ_BMSCLASSIC_IV)).unwrap();
+        assert_eq!(parsed.detected_iv, WZ_GMSIV);
+        assert_eq!(parsed.properties.len(), 3);
+
+        let arc: Arc<[u8]> = Arc::from(bytes.as_slice());
+        let lazy = parse_img_lazy(Arc::clone(&arc), None).unwrap();
+        assert_eq!(lazy.detected_iv, WZ_GMSIV);
+        assert!(matches!(&lazy.properties[2].1, WzProperty::Canvas(c) if c.png_data.is_lazy()));
+
+        let (origin, iv) =
+            parse_img_path_lazy(Arc::clone(&arc), &["gamma", "origin"], None).unwrap();
+        assert_eq!(iv, WZ_GMSIV);
+        assert!(matches!(origin, Some(WzProperty::Vector { x: 5, y: 6 })));
+
+        let (keys, iv) = parse_img_root_keys(&bytes, None).unwrap();
+        assert_eq!(iv, WZ_GMSIV);
+        assert_eq!(keys, vec!["alpha", "beta", "gamma"]);
+
+        let (img_off, index, iv) = parse_img_root_index(&bytes, None).unwrap();
+        assert_eq!(iv, WZ_GMSIV);
+        assert_eq!(index.len(), 3);
+        assert_eq!(index[2].name, "gamma");
+        assert!(index[2].value_size > 0);
+
+        let mut reader =
+            WzBinaryReader::new(Cursor::new(&*arc), iv, WzHeader::dummy(arc.len() as u64), 0);
+        let gamma = parse_image_value_at_lazy(
+            &mut reader,
+            Arc::clone(&arc),
+            img_off,
+            index[2].value_offset,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(gamma, WzProperty::Canvas(c) if c.png_data.is_lazy() && c.width == 2));
     }
 }

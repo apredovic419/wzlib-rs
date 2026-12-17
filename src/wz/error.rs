@@ -25,6 +25,12 @@ pub enum WzError {
     #[error("Unsupported PNG format: {0}")]
     UnsupportedPngFormat(u32),
 
+    #[error("Invalid canvas dimensions: {width}x{height}")]
+    InvalidCanvasDimensions { width: i32, height: i32 },
+
+    #[error("Insufficient pixel data: expected {expected} bytes, got {actual}")]
+    InsufficientPixelData { expected: usize, actual: usize },
+
     #[error("Invalid image header byte: 0x{0:02X}")]
     InvalidImageHeader(u8),
 

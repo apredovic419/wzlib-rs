@@ -173,9 +173,7 @@ fn write_prop(out: &mut String, name: &str, prop: &WzProperty, mode: &XmlMode, d
                 // Decode WZ pixels → RGBA8888 → standard PNG (HaRepacker-compatible).
                 // The exported PNG is full-resolution (scale already applied), so
                 // re-import yields a scale-0 canvas carrying the same image.
-                if let Ok(png_bytes) =
-                    canvas_to_standard_png(c.width, c.height, c.scale, c.format, &c.png_data)
-                {
+                if let Ok(png_bytes) = canvas_to_standard_png(c) {
                     out.push_str(" basedata=\"");
                     out.push_str(&base64::engine::general_purpose::STANDARD.encode(&png_bytes));
                     out.push_str("\"");
@@ -645,17 +643,10 @@ fn unpack_sound_from_attrs(attrs: &HashMap<String, String>) -> (Vec<u8>, Vec<u8>
 
 /// Decode a Canvas WZ pixel blob to a standard PNG file.
 ///
-/// Pipeline: zlib-decompress → decode WZ pixels → RGBA8888 → encode as PNG.
-fn canvas_to_standard_png(
-    width: i32,
-    height: i32,
-    scale: u8,
-    format: WzPngFormat,
-    png_data: &[u8],
-) -> WzResult<Vec<u8>> {
-    let raw = image::decompress_png_data(png_data, None)?;
-    let rgba = image::decode_canvas_pixels(&raw, width as u32, height as u32, scale, format)?;
-    rgba_to_png_bytes(&rgba, width as u32, height as u32)
+/// Pipeline: auto-decrypt/inflate → decode WZ pixels → RGBA8888 → encode as PNG.
+fn canvas_to_standard_png(canvas: &CanvasProperty) -> WzResult<Vec<u8>> {
+    let rgba = image::decode_canvas_auto(canvas, image::DecodeOptions::default())?;
+    rgba_to_png_bytes(&rgba, canvas.width as u32, canvas.height as u32)
 }
 
 /// Encode RGBA8888 bytes as a standard PNG file.

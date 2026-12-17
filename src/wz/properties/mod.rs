@@ -160,6 +160,15 @@ pub struct CanvasProperty {
     pub png_data: BlobData,
 }
 
+impl CanvasProperty {
+    pub fn decode_rgba(
+        &self,
+        options: crate::image::DecodeOptions,
+    ) -> crate::wz::error::WzResult<Vec<u8>> {
+        crate::image::decode_canvas_auto(self, options)
+    }
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SoundProperty {
