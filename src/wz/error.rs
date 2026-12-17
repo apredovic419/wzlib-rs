@@ -34,6 +34,9 @@ pub enum WzError {
     #[error("Invalid image header byte: 0x{0:02X}")]
     InvalidImageHeader(u8),
 
+    #[error("Image not found in WZ archive: {0}")]
+    ImageNotFound(String),
+
     #[error("Unexpected end of data")]
     UnexpectedEof,
 

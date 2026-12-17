@@ -9,6 +9,12 @@ use super::header::WzHeader;
 use super::keys::WzKey;
 use crate::crypto::constants::WZ_OFFSET_CONSTANT;
 
+/// Maximum bytes allocated in a single read (256 MiB).
+///
+/// Prevents OOM panics (which become WASM `unreachable` traps) from corrupted
+/// size fields in a single WZ property or `.img` entry.
+pub(crate) const MAX_READ: usize = 256 * 1024 * 1024;
+
 pub struct WzBinaryReader<R: Read + Seek> {
     reader: R,
     pub wz_key: WzKey,
@@ -77,9 +83,6 @@ impl<R: Read + Seek> WzBinaryReader<R> {
     }
 
     pub fn read_bytes(&mut self, len: usize) -> WzResult<Vec<u8>> {
-        // Prevent OOM panics (which become WASM `unreachable` traps) from
-        // corrupted size values. No single WZ property should exceed 256 MB.
-        const MAX_READ: usize = 256 * 1024 * 1024;
         if len > MAX_READ {
             return Err(WzError::Custom(format!(
                 "Read request too large: {} bytes (max {})",

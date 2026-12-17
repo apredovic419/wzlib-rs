@@ -17,7 +17,8 @@ pub use wz::binary_writer::WzBinaryWriter;
 pub use wz::directory::{WzDirectoryEntry, WzImageEntry};
 pub use wz::error::WzError;
 pub use wz::file::{
-    detect_file_type, parse_hotfix_data_wz, parse_hotfix_data_wz_with_user_key, WzFile, WzFileType,
+    detect_file_type, parse_hotfix_data_wz, parse_hotfix_data_wz_with_user_key, WzArchive, WzFile,
+    WzFileType,
 };
 #[cfg(feature = "write")]
 pub use wz::file::{save_hotfix_data_wz, save_hotfix_data_wz_with_user_key};
@@ -41,7 +42,8 @@ pub use wz::ms_file::{
     MsSaveEntry, MsVersion,
 };
 pub use wz::properties::{
-    BlobData, CanvasData, CanvasProperty, RawDataProperty, SoundProperty, VideoProperty, WzProperty,
+    get_property_path, resolve_uol, resolve_uol_with_path, BlobData, CanvasData, CanvasProperty,
+    RawDataProperty, SoundProperty, VideoProperty, WzProperty,
 };
 pub use wz::types::WzMapleVersion;
 pub use wz::types::WzPngFormat;

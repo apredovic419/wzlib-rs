@@ -70,6 +70,21 @@ impl WzDirectoryEntry {
     pub fn parse<R: std::io::Read + std::io::Seek>(
         reader: &mut WzBinaryReader<R>,
     ) -> WzResult<Self> {
+        Self::parse_inner(reader, false)
+    }
+
+    /// Like [`WzDirectoryEntry::parse`], but propagates subdirectory parse
+    /// errors instead of silently keeping an empty directory stub.
+    pub fn parse_strict<R: std::io::Read + std::io::Seek>(
+        reader: &mut WzBinaryReader<R>,
+    ) -> WzResult<Self> {
+        Self::parse_inner(reader, true)
+    }
+
+    fn parse_inner<R: std::io::Read + std::io::Seek>(
+        reader: &mut WzBinaryReader<R>,
+        strict: bool,
+    ) -> WzResult<Self> {
         let entry_count = reader.read_compressed_int()?;
 
         // Sanity check — garbled data from wrong version hash will produce huge counts
@@ -164,20 +179,57 @@ impl WzDirectoryEntry {
 
         for (mut subdir, offset) in subdirs_with_offset {
             reader.seek(offset)?;
-            match WzDirectoryEntry::parse(reader) {
+            match WzDirectoryEntry::parse_inner(reader, strict) {
                 Ok(parsed) => {
                     subdir.subdirectories = parsed.subdirectories;
                     subdir.images = parsed.images;
                     dir.subdirectories.push(subdir);
                 }
-                Err(_) => {
-                    // If subdirectory parse fails, still include it (empty)
+                Err(e) => {
+                    if strict {
+                        return Err(e);
+                    }
+                    // Lenient mode: still include failed subdirectory as empty
                     dir.subdirectories.push(subdir);
                 }
             }
         }
 
         Ok(dir)
+    }
+
+    pub fn find_image(&self, path: &str) -> Option<&WzImageEntry> {
+        let mut parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let img_name = parts.pop()?;
+        let mut dir = self;
+        for seg in parts {
+            dir = dir.subdirectories.iter().find(|d| d.name == seg)?;
+        }
+        dir.images.iter().find(|i| i.name == img_name)
+    }
+
+    pub fn list_image_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.collect_image_paths("", &mut out);
+        out
+    }
+
+    fn collect_image_paths(&self, prefix: &str, out: &mut Vec<String>) {
+        for img in &self.images {
+            if prefix.is_empty() {
+                out.push(img.name.clone());
+            } else {
+                out.push(format!("{}/{}", prefix, img.name));
+            }
+        }
+        for sub in &self.subdirectories {
+            let next = if prefix.is_empty() {
+                sub.name.clone()
+            } else {
+                format!("{}/{}", prefix, sub.name)
+            };
+            sub.collect_image_paths(&next, out);
+        }
     }
 
     // ── Writing ──────────────────────────────────────────────────────
@@ -690,5 +742,22 @@ mod tests {
         assert_eq!(dir.subdirectories[0].name, "bad");
         assert!(dir.subdirectories[0].subdirectories.is_empty());
         assert!(dir.subdirectories[0].images.is_empty());
+    }
+
+    #[test]
+    fn test_parse_strict_propagates_subdir_error() {
+        let mut data = Vec::new();
+        data.push(0x01);
+        data.push(WzDirectoryType::Directory as u8);
+        data.extend_from_slice(&encode_wz_ascii("bad"));
+        data.push(0);
+        data.push(0);
+        let offset_pos = data.len() as u32;
+        let bad_pos = offset_pos + 4;
+        data.extend_from_slice(&encode_wz_offset(offset_pos, bad_pos));
+        data.push(0xFF); // invalid entry count = -1
+
+        let mut reader = make_reader(data);
+        assert!(WzDirectoryEntry::parse_strict(&mut reader).is_err());
     }
 }

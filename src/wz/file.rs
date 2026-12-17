@@ -2,13 +2,15 @@
 //!
 //! Ported from MapleLib's `WzFile.cs`.
 
-use std::io::{Cursor, Read, Seek};
+use std::collections::HashMap;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use super::binary_reader::WzBinaryReader;
-use super::directory::WzDirectoryEntry;
+use super::directory::{WzDirectoryEntry, WzImageEntry};
 use super::error::{WzError, WzResult};
 use super::header::WzHeader;
-use super::image::parse_image;
+use super::image::{parse_image, parse_image_lazy, parse_image_path, ParsedImage};
 use super::properties::WzProperty;
 use super::types::WzMapleVersion;
 
@@ -82,6 +84,7 @@ pub struct WzFile {
 }
 
 impl WzFile {
+    /// See [`Self::parse_reader`] for `expected_version` validation semantics.
     pub fn parse(
         data: &[u8],
         maple_version: WzMapleVersion,
@@ -90,6 +93,7 @@ impl WzFile {
         Self::parse_with_iv(data, maple_version, maple_version.iv(), expected_version)
     }
 
+    /// See [`Self::parse_reader`] for `expected_version` validation semantics.
     pub fn parse_with_iv(
         data: &[u8],
         maple_version: WzMapleVersion,
@@ -99,6 +103,7 @@ impl WzFile {
         Self::parse_with_iv_and_user_key(data, maple_version, iv, expected_version, None)
     }
 
+    /// See [`Self::parse_reader`] for `expected_version` validation semantics.
     pub fn parse_with_iv_and_user_key(
         data: &[u8],
         maple_version: WzMapleVersion,
@@ -107,8 +112,21 @@ impl WzFile {
         user_key: Option<[u8; 128]>,
     ) -> WzResult<Self> {
         let mut cursor = Cursor::new(data);
-        let header = WzHeader::parse(&mut cursor)?;
-        let mut reader = WzBinaryReader::new(cursor, iv, header.clone(), 0);
+        Self::parse_reader(&mut cursor, maple_version, iv, expected_version, user_key)
+    }
+
+    /// When `expected_version` is `Some(v)`, it is tried first using the same
+    /// directory-parse and first-image header check as version probing; if
+    /// validation fails, probing falls back to scanning `0..2000`.
+    pub fn parse_reader<R: Read + Seek>(
+        source: &mut R,
+        maple_version: WzMapleVersion,
+        iv: [u8; 4],
+        expected_version: Option<i16>,
+        user_key: Option<[u8; 128]>,
+    ) -> WzResult<Self> {
+        let header = WzHeader::parse(source)?;
+        let mut reader = WzBinaryReader::new(source, iv, header.clone(), 0);
         if let Some(uk) = user_key {
             reader.wz_key = super::keys::WzKey::with_user_key(iv, uk);
         }
@@ -140,20 +158,16 @@ impl WzFile {
         reader.seek(entry_count_pos)?;
 
         if let Some(ver) = expected_version {
-            let hash = check_and_get_version_hash(wz_version_header, ver);
-            if hash != 0 {
-                reader.hash = hash;
-                let dir = WzDirectoryEntry::parse(&mut reader)?;
-                return Ok(WzFile {
-                    header: reader.header,
-                    version: ver,
-                    version_hash: hash,
-                    maple_version,
-                    iv,
-                    user_key,
-                    is_64bit,
-                    directory: dir,
-                });
+            if let Some(result) = try_decode(
+                &mut reader,
+                wz_version_header,
+                ver,
+                is_64bit,
+                maple_version,
+                iv,
+                user_key,
+            )? {
+                return Ok(result);
             }
         }
 
@@ -256,6 +270,205 @@ impl WzFile {
         }
 
         Ok(output)
+    }
+}
+
+/// Seek-based `.wz` archive reader that parses only the directory table up front
+/// and seeks on demand to read or parse individual `.img` entries without loading
+/// the entire archive into memory.
+pub struct WzArchive<R: Read + Seek> {
+    reader: R,
+    file: WzFile,
+    image_index: HashMap<String, (u64, i32)>,
+}
+
+impl<R: Read + Seek> WzArchive<R> {
+    /// See [`WzFile::parse_reader`] for `expected_version` validation semantics.
+    pub fn open(
+        reader: R,
+        maple_version: WzMapleVersion,
+        expected_version: Option<i16>,
+    ) -> WzResult<Self> {
+        Self::open_with_iv_and_user_key(
+            reader,
+            maple_version,
+            maple_version.iv(),
+            expected_version,
+            None,
+        )
+    }
+
+    /// See [`WzFile::parse_reader`] for `expected_version` validation semantics.
+    pub fn open_with_iv(
+        reader: R,
+        maple_version: WzMapleVersion,
+        iv: [u8; 4],
+        expected_version: Option<i16>,
+    ) -> WzResult<Self> {
+        Self::open_with_iv_and_user_key(reader, maple_version, iv, expected_version, None)
+    }
+
+    /// See [`WzFile::parse_reader`] for `expected_version` validation semantics.
+    pub fn open_with_iv_and_user_key(
+        mut reader: R,
+        maple_version: WzMapleVersion,
+        iv: [u8; 4],
+        expected_version: Option<i16>,
+        user_key: Option<[u8; 128]>,
+    ) -> WzResult<Self> {
+        let file =
+            WzFile::parse_reader(&mut reader, maple_version, iv, expected_version, user_key)?;
+        let mut image_index = HashMap::new();
+        index_directory_images(&file.directory, "", &mut image_index);
+        Ok(WzArchive {
+            reader,
+            file,
+            image_index,
+        })
+    }
+
+    pub fn file(&self) -> &WzFile {
+        &self.file
+    }
+
+    pub fn header(&self) -> &WzHeader {
+        &self.file.header
+    }
+
+    pub fn version(&self) -> i16 {
+        self.file.version
+    }
+
+    pub fn version_hash(&self) -> u32 {
+        self.file.version_hash
+    }
+
+    pub fn iv(&self) -> [u8; 4] {
+        self.file.iv
+    }
+
+    pub fn directory(&self) -> &WzDirectoryEntry {
+        &self.file.directory
+    }
+
+    pub fn list_images(&self) -> Vec<String> {
+        self.file.directory.list_image_paths()
+    }
+
+    pub fn find_image(&self, path: &str) -> Option<&WzImageEntry> {
+        self.file.directory.find_image(path)
+    }
+
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    fn lookup_offset_size(&self, path: &str) -> WzResult<(u64, i32)> {
+        let normalized = path.trim_matches('/');
+        self.image_index
+            .get(normalized)
+            .copied()
+            .ok_or_else(|| WzError::ImageNotFound(path.to_string()))
+    }
+
+    pub fn read_image_bytes(&mut self, path: &str) -> WzResult<Vec<u8>> {
+        let (offset, size) = self.lookup_offset_size(path)?;
+        if size < 0 {
+            return Err(WzError::Custom(format!("Invalid image size: {}", size)));
+        }
+        let size = size as usize;
+        if size > super::binary_reader::MAX_READ {
+            return Err(WzError::Custom(format!(
+                "Image '{}' too large to read: {} bytes (max {})",
+                path,
+                size,
+                super::binary_reader::MAX_READ
+            )));
+        }
+        self.reader.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; size];
+        self.reader.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn parse_image(&mut self, path: &str) -> WzResult<ParsedImage> {
+        let (offset, _) = self.lookup_offset_size(path)?;
+        let iv = self.file.iv;
+        let user_key = self.file.user_key;
+        let header = self.file.header.clone();
+        let hash = self.file.version_hash;
+
+        self.reader.seek(SeekFrom::Start(offset))?;
+        let mut bin = WzBinaryReader::new(&mut self.reader, iv, header, 0);
+        if let Some(uk) = user_key {
+            bin.wz_key = super::keys::WzKey::with_user_key(iv, uk);
+        }
+        bin.hash = hash;
+        let properties = parse_image(&mut bin)?;
+        Ok(ParsedImage {
+            properties,
+            detected_iv: bin.wz_key.iv(),
+        })
+    }
+
+    pub fn parse_image_lazy(&mut self, path: &str) -> WzResult<ParsedImage> {
+        let raw = self.read_image_bytes(path)?;
+        let src: Arc<[u8]> = Arc::from(raw);
+        let iv = self.file.iv;
+        let len = src.len() as u64;
+        let mut bin = WzBinaryReader::new(Cursor::new(&*src), iv, WzHeader::dummy(len), 0);
+        if let Some(uk) = self.file.user_key {
+            bin.wz_key = super::keys::WzKey::with_user_key(iv, uk);
+        }
+        let properties = parse_image_lazy(&mut bin, Arc::clone(&src))?;
+        Ok(ParsedImage {
+            properties,
+            detected_iv: bin.wz_key.iv(),
+        })
+    }
+
+    pub fn parse_image_path(
+        &mut self,
+        img_path: &str,
+        prop_path: &[&str],
+    ) -> WzResult<(Option<WzProperty>, [u8; 4])> {
+        let (offset, _) = self.lookup_offset_size(img_path)?;
+        let iv = self.file.iv;
+        let user_key = self.file.user_key;
+        let header = self.file.header.clone();
+        let hash = self.file.version_hash;
+
+        self.reader.seek(SeekFrom::Start(offset))?;
+        let mut bin = WzBinaryReader::new(&mut self.reader, iv, header, 0);
+        if let Some(uk) = user_key {
+            bin.wz_key = super::keys::WzKey::with_user_key(iv, uk);
+        }
+        bin.hash = hash;
+        let prop = parse_image_path(&mut bin, prop_path)?;
+        Ok((prop, bin.wz_key.iv()))
+    }
+}
+
+fn index_directory_images(
+    dir: &WzDirectoryEntry,
+    prefix: &str,
+    out: &mut HashMap<String, (u64, i32)>,
+) {
+    for img in &dir.images {
+        let key = if prefix.is_empty() {
+            img.name.clone()
+        } else {
+            format!("{}/{}", prefix, img.name)
+        };
+        out.insert(key, (img.offset, img.size));
+    }
+    for sub in &dir.subdirectories {
+        let next = if prefix.is_empty() {
+            sub.name.clone()
+        } else {
+            format!("{}/{}", prefix, sub.name)
+        };
+        index_directory_images(sub, &next, out);
     }
 }
 
@@ -977,5 +1190,98 @@ mod tests {
         assert_eq!(props[0].1.as_int(), Some(2));
         // Reader stayed on BMS key
         assert_eq!(reader.wz_key.iv(), WZ_BMSCLASSIC_IV);
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn test_wz_archive_seek_read_parse_and_path() {
+        use crate::crypto::{WZ_BMSCLASSIC_IV, WZ_GMSIV};
+        use crate::wz::directory::{WzDirectoryEntry, WzImageEntry};
+
+        let mut sub = WzDirectoryEntry::new("Mob".into(), WzDirectoryType::Directory as u8);
+        sub.images.push(WzImageEntry {
+            name: "0100100.img".into(),
+            size: 0,
+            checksum: 0,
+            offset: 0,
+            properties: Some(vec![(
+                "info".into(),
+                WzProperty::SubProperty {
+                    properties: vec![("maxHP".into(), WzProperty::Int(15))],
+                },
+            )]),
+            raw_data: None,
+            iv: Some(WZ_GMSIV),
+        });
+        let mut root = WzDirectoryEntry::root();
+        root.subdirectories.push(sub);
+
+        let version = 83i16;
+        let hash = compute_version_hash(version);
+        let mut wz_file = WzFile {
+            header: WzHeader {
+                ident: "PKG1".into(),
+                file_size: 0,
+                data_start: 60,
+                copyright: String::new(),
+            },
+            version,
+            version_hash: hash,
+            maple_version: WzMapleVersion::Bms,
+            iv: WZ_BMSCLASSIC_IV,
+            user_key: None,
+            is_64bit: false,
+            directory: root,
+        };
+        let saved = wz_file.save().unwrap();
+
+        let mut archive = WzArchive::open(Cursor::new(saved), WzMapleVersion::Bms, Some(83))
+            .expect("open archive");
+        assert_eq!(archive.version(), 83);
+        assert_eq!(archive.list_images(), vec!["Mob/0100100.img"]);
+        assert!(archive.find_image("Mob/0100100.img").is_some());
+
+        let parsed = archive.parse_image("Mob/0100100.img").unwrap();
+        assert_eq!(parsed.detected_iv, WZ_GMSIV);
+        assert_eq!(
+            crate::wz::properties::get_property_path(&parsed.properties, &["info", "maxHP"])
+                .and_then(WzProperty::as_int),
+            Some(15)
+        );
+
+        let lazy = archive.parse_image_lazy("Mob/0100100.img").unwrap();
+        assert_eq!(lazy.detected_iv, WZ_GMSIV);
+
+        let (hp, iv) = archive
+            .parse_image_path("Mob/0100100.img", &["info", "maxHP"])
+            .unwrap();
+        assert_eq!(iv, WZ_GMSIV);
+        assert_eq!(hp.and_then(|p| p.as_int()), Some(15));
+
+        assert!(matches!(
+            archive.read_image_bytes("Mob/missing.img"),
+            Err(WzError::ImageNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_wz_archive_read_image_bytes_rejects_negative_and_oversized_entries() {
+        let data = build_pkg1_stub(&[0x34, 0x00, 0x00]); // encVer=0x34, count=0
+        let mut archive = WzArchive::open(Cursor::new(data), WzMapleVersion::Bms, None)
+            .expect("open empty stub archive");
+        archive.image_index.insert("neg.img".into(), (0, -1));
+        archive.image_index.insert(
+            "huge.img".into(),
+            (0, super::super::binary_reader::MAX_READ as i32 + 1),
+        );
+
+        assert!(matches!(
+            archive.read_image_bytes("neg.img"),
+            Err(WzError::Custom(_))
+        ));
+        assert!(matches!(
+            archive.read_image_bytes("huge.img"),
+            Err(WzError::Custom(_))
+        ));
     }
 }

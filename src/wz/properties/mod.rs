@@ -247,6 +247,31 @@ impl WzProperty {
         }
     }
 
+    /// Coerces numeric and plain-decimal string properties to `i64`.
+    ///
+    /// Accepts `Short`/`Int`/`Long` directly, finite in-range `Float`/`Double`
+    /// (rounded with ties-to-even), and whitespace-trimmed plain decimal `String`s
+    /// (`[+-]?(?:\d+(?:\.\d*)?|\.\d+)`, also rounded with ties-to-even).
+    /// Rejects `NaN`, infinities, out-of-range values, thousands separators,
+    /// scientific notation, and non-decimal prefixes.
+    pub fn as_int_coerced(&self) -> Option<i64> {
+        match self {
+            WzProperty::Short(v) => Some(*v as i64),
+            WzProperty::Int(v) => Some(*v as i64),
+            WzProperty::Long(v) => Some(*v),
+            WzProperty::Float(v) => round_to_i64(*v as f64),
+            WzProperty::Double(v) => round_to_i64(*v),
+            WzProperty::String(s) => {
+                let trimmed = s.trim();
+                trimmed
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| parse_plain_decimal_f64(trimmed).and_then(round_to_i64))
+            }
+            _ => None,
+        }
+    }
+
     pub fn as_float(&self) -> Option<f64> {
         match self {
             WzProperty::Float(v) => Some(*v as f64),
@@ -263,6 +288,48 @@ impl WzProperty {
         }
     }
 
+    pub fn as_vector(&self) -> Option<(i32, i32)> {
+        match self {
+            WzProperty::Vector { x, y } => Some((*x, *y)),
+            _ => None,
+        }
+    }
+
+    pub fn as_canvas(&self) -> Option<&CanvasProperty> {
+        match self {
+            WzProperty::Canvas(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn as_sound(&self) -> Option<&SoundProperty> {
+        match self {
+            WzProperty::Sound(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_raw_data(&self) -> Option<&RawDataProperty> {
+        match self {
+            WzProperty::RawData(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    pub fn as_video(&self) -> Option<&VideoProperty> {
+        match self {
+            WzProperty::Video(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_lua(&self) -> Option<&BlobData> {
+        match self {
+            WzProperty::Lua(b) => Some(b),
+            _ => None,
+        }
+    }
+
     pub fn children(&self) -> Option<&[(String, WzProperty)]> {
         match self {
             WzProperty::SubProperty { properties } => Some(properties),
@@ -274,12 +341,128 @@ impl WzProperty {
         }
     }
 
+    pub fn children_mut(&mut self) -> Option<&mut Vec<(String, WzProperty)>> {
+        match self {
+            WzProperty::SubProperty { properties } => Some(properties),
+            WzProperty::Canvas(c) => Some(&mut c.properties),
+            WzProperty::Convex { points } => Some(points),
+            WzProperty::Video(v) => Some(&mut v.properties),
+            // Type-1 RawData can hold child properties even when initially empty,
+            // allowing callers to populate them; `children()` keeps the legacy
+            // `!r.properties.is_empty()` check.
+            WzProperty::RawData(r) if r.raw_type == 1 => Some(&mut r.properties),
+            _ => None,
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&WzProperty> {
         self.children()?
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, p)| p)
     }
+
+    pub fn get_path(&self, path: &[&str]) -> Option<&WzProperty> {
+        let mut cur = self;
+        for &seg in path {
+            cur = cur.get(seg)?;
+        }
+        Some(cur)
+    }
+
+    pub fn resolve_uol(&self, path: &[&str]) -> Option<&WzProperty> {
+        let children = self.children()?;
+        resolve_uol(children, path)
+    }
+}
+
+pub fn get_property_path<'a>(
+    root: &'a [(String, WzProperty)],
+    path: &[&str],
+) -> Option<&'a WzProperty> {
+    let (&first, rest) = path.split_first()?;
+    let mut cur = root.iter().find(|(n, _)| n == first).map(|(_, p)| p)?;
+    for &seg in rest {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+/// Resolve a property path in `root`, following relative `WzProperty::Uol` links
+/// (such as `"../stand/0"`) up to 32 hops and returning `(resolved_path, target)`.
+pub fn resolve_uol_with_path<'a>(
+    root: &'a [(String, WzProperty)],
+    source_path: &[&str],
+) -> Option<(Vec<String>, &'a WzProperty)> {
+    const MAX_UOL_DEPTH: usize = 32;
+
+    let mut cur_path: Vec<String> = source_path.iter().map(|s| (*s).to_string()).collect();
+    for _ in 0..=MAX_UOL_DEPTH {
+        let refs: Vec<&str> = cur_path.iter().map(String::as_str).collect();
+        let prop = get_property_path(root, &refs)?;
+        match prop {
+            WzProperty::Uol(target) => {
+                // UOL paths are relative to the UOL node's parent container.
+                let mut next = cur_path[..cur_path.len().saturating_sub(1)].to_vec();
+                for seg in target.split('/') {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            next.pop()?;
+                        }
+                        other => next.push(other.to_string()),
+                    }
+                }
+                cur_path = next;
+            }
+            _ => return Some((cur_path, prop)),
+        }
+    }
+    None
+}
+
+pub fn resolve_uol<'a>(
+    root: &'a [(String, WzProperty)],
+    source_path: &[&str],
+) -> Option<&'a WzProperty> {
+    resolve_uol_with_path(root, source_path).map(|(_, prop)| prop)
+}
+
+fn round_to_i64(v: f64) -> Option<i64> {
+    // 2^63 is the exact f64 exclusive upper bound for i64; i64::MIN (-2^63) is exact in f64.
+    const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
+    if !v.is_finite() {
+        return None;
+    }
+    let rounded = v.round_ties_even();
+    if rounded >= i64::MIN as f64 && rounded < I64_MAX_EXCLUSIVE_F64 {
+        Some(rounded as i64)
+    } else {
+        None
+    }
+}
+
+fn parse_plain_decimal_f64(s: &str) -> Option<f64> {
+    let body = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if body.is_empty() {
+        return None;
+    }
+    let mut saw_dot = false;
+    let mut saw_digit = false;
+    for b in body.bytes() {
+        match b {
+            b'0'..=b'9' => saw_digit = true,
+            b'.' if !saw_dot => saw_dot = true,
+            _ => return None,
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    s.parse::<f64>().ok()
 }
 
 #[cfg(test)]
@@ -459,5 +642,122 @@ mod tests {
     #[test]
     fn test_get_returns_none_on_leaf() {
         assert!(WzProperty::Int(1).get("anything").is_none());
+    }
+
+    #[test]
+    fn test_ergonomic_accessors_and_get_path() {
+        assert_eq!(
+            WzProperty::String(" 123 ".into()).as_int_coerced(),
+            Some(123)
+        );
+        assert_eq!(WzProperty::Float(42.9).as_int_coerced(), Some(43));
+        assert_eq!(WzProperty::Float(1.5).as_int_coerced(), Some(2));
+        assert_eq!(WzProperty::Float(2.5).as_int_coerced(), Some(2));
+        assert_eq!(WzProperty::Double(12.5).as_int_coerced(), Some(12));
+        assert_eq!(WzProperty::Double(13.5).as_int_coerced(), Some(14));
+        assert_eq!(WzProperty::Float(f32::NAN).as_int_coerced(), None);
+        assert_eq!(WzProperty::Float(f32::INFINITY).as_int_coerced(), None);
+        assert_eq!(WzProperty::Double(f64::NEG_INFINITY).as_int_coerced(), None);
+        assert_eq!(WzProperty::Double(1e30).as_int_coerced(), None);
+        assert_eq!(WzProperty::String("12.5".into()).as_int_coerced(), Some(12));
+        assert_eq!(WzProperty::String("13.5".into()).as_int_coerced(), Some(14));
+        assert_eq!(WzProperty::String("-2.6".into()).as_int_coerced(), Some(-3));
+        assert_eq!(
+            WzProperty::String("2.000000".into()).as_int_coerced(),
+            Some(2)
+        );
+        assert_eq!(WzProperty::String(".5".into()).as_int_coerced(), Some(0));
+        assert_eq!(WzProperty::String("1.".into()).as_int_coerced(), Some(1));
+        assert_eq!(
+            WzProperty::String(i64::MAX.to_string()).as_int_coerced(),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            WzProperty::String(i64::MIN.to_string()).as_int_coerced(),
+            Some(i64::MIN)
+        );
+        assert_eq!(WzProperty::String("abc".into()).as_int_coerced(), None);
+        assert_eq!(WzProperty::String("inf".into()).as_int_coerced(), None);
+        assert_eq!(WzProperty::String("NaN".into()).as_int_coerced(), None);
+        assert_eq!(WzProperty::String("1e3".into()).as_int_coerced(), None);
+        assert_eq!(WzProperty::String("0x10".into()).as_int_coerced(), None);
+        assert_eq!(WzProperty::String("1,000".into()).as_int_coerced(), None);
+        assert_eq!(WzProperty::String(".".into()).as_int_coerced(), None);
+        assert_eq!(WzProperty::String("-".into()).as_int_coerced(), None);
+        assert_eq!(
+            WzProperty::Vector { x: -5, y: 12 }.as_vector(),
+            Some((-5, 12))
+        );
+
+        let mut root = WzProperty::SubProperty {
+            properties: vec![(
+                "stand".into(),
+                WzProperty::SubProperty {
+                    properties: vec![(
+                        "0".into(),
+                        WzProperty::Canvas(Box::new(CanvasProperty {
+                            width: 10,
+                            height: 20,
+                            format: WzPngFormat::Bgra8888,
+                            scale: 0,
+                            properties: vec![("origin".into(), WzProperty::Vector { x: 1, y: 2 })],
+                            png_data: BlobData::default(),
+                        })),
+                    )],
+                },
+            )],
+        };
+
+        assert_eq!(
+            root.get_path(&["stand", "0", "origin"])
+                .and_then(WzProperty::as_vector),
+            Some((1, 2))
+        );
+        assert_eq!(
+            root.get_path(&["stand", "0"])
+                .and_then(WzProperty::as_canvas)
+                .map(|c| (c.width, c.height)),
+            Some((10, 20))
+        );
+
+        root.children_mut()
+            .unwrap()
+            .push(("extra".into(), WzProperty::Int(9)));
+        assert_eq!(root.get("extra").and_then(WzProperty::as_int), Some(9));
+    }
+
+    #[test]
+    fn test_resolve_uol_chained_and_cycle_guard() {
+        let root = vec![
+            (
+                "stand".into(),
+                WzProperty::SubProperty {
+                    properties: vec![("0".into(), WzProperty::Int(777))],
+                },
+            ),
+            (
+                "walk".into(),
+                WzProperty::SubProperty {
+                    properties: vec![
+                        ("0".into(), WzProperty::Uol("../stand/0".into())),
+                        ("1".into(), WzProperty::Uol("0".into())),
+                        ("loop_a".into(), WzProperty::Uol("loop_b".into())),
+                        ("loop_b".into(), WzProperty::Uol("loop_a".into())),
+                        ("escape".into(), WzProperty::Uol("../../../stand/0".into())),
+                    ],
+                },
+            ),
+        ];
+
+        let (resolved_path, target) = resolve_uol_with_path(&root, &["walk", "1"]).unwrap();
+        assert_eq!(resolved_path, vec!["stand", "0"]);
+        assert_eq!(target.as_int(), Some(777));
+
+        assert_eq!(
+            resolve_uol(&root, &["stand", "0"]).and_then(WzProperty::as_int),
+            Some(777)
+        );
+        assert!(resolve_uol(&root, &["walk", "loop_a"]).is_none());
+        assert!(resolve_uol(&root, &["walk", "escape"]).is_none());
     }
 }
